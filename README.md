@@ -292,6 +292,7 @@ Anything else is forwarded to the tool: `--model sonnet`, `--yolo`, etc.
 hcom                           # TUI dashboard
 hcom send -b @luna -- hey      # one-off message to an agent (-b = from bigboss, the human)
 hcom send -b @review -- hey    # catalog group: its in-scope members, started if stopped
+                               # an agent's send whose --name contradicts its shell's binding is refused
 hcom list                      # active agents; list <name> for details, --stopped for stopped ones
 hcom listen 60                 # block until a message arrives
 hcom events --wait <filters>   # block until a matching event, for scripting

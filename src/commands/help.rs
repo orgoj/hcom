@@ -364,6 +364,10 @@ const SEND_HELP: &[HelpEntry] = &[
     ("  --from <name>", "External sender identity"),
     ("  -b", "Shorthand for --from bigboss"),
     ("  --name <name>", "Your identity (agent name or UUID)"),
+    (
+        "",
+        "  refused if this shell is bound to another agent (fix: hcom start --as <name>)",
+    ),
     ("", ""),
     ("Output:", ""),
     ("  --json", "JSON receipt; leaves mail unread"),
@@ -1399,8 +1403,9 @@ Launch:\n\
 \x20 hcom's own flags. Use --dry-run to see the command without running it.\n\
 \n\
 Commands:\n\
-\x20 send         Send message (@name, @tag-, @group)\n\
-\x20 listen       Block until message or event arrives\n\
+\x20 send         Send message (@name, @tag-, @group);\n\
+\x20              refused when --name contradicts this shell's binding\n\
+\x20 listen      Block until message or event arrives\n\
 \x20 list         Show agents, status, unread counts (↻<agent> marks roaming)\n\
 \x20 events       Query event stream, manage subscriptions\n\
 \x20 bundle       Structured context packages for handoffs\n\
@@ -2084,6 +2089,14 @@ mod tests {
             get_help_text().contains("send --project-dir <DIR> picks another project for them;")
         );
         assert!(get_command_help("send").contains("--project-dir <DIR>"));
+    }
+
+    #[test]
+    fn send_help_documents_the_name_binding_refusal() {
+        assert!(
+            get_command_help("send").contains("refused if this shell is bound to another agent")
+        );
+        assert!(get_help_text().contains("refused when --name contradicts this shell's binding"));
     }
 
     #[test]

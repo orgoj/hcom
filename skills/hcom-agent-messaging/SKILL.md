@@ -28,7 +28,7 @@ the user's text
 EOF
 ```
 
-All flags go before `--`; everything after `--` is the message. `@<group>` reaches every catalog agent of that group in your scope and starts stopped ones. Intents: `request` (want reply), `inform` (no reply needed), `ack` (answer to a `request`, requires `--reply-to`; to an `inform` or `ack` reply with `inform --reply-to`). No need to run `hcom status`, `hcom list` or `--help` before sending; use them only if the send fails.
+All flags go before `--`; everything after `--` is the message. `@<group>` reaches every catalog agent of that group in your scope and starts stopped ones. Intents: `request` (want reply), `inform` (no reply needed), `ack` (answer to a `request`, requires `--reply-to`; to an `inform` or `ack` reply with `inform --reply-to`). No need to run `hcom status`, `hcom list` or `--help` before sending; use them only if the send fails. A send refused because this shell is bound to another agent: use the name it names, or `hcom start --as <your-name>` if yours is right.
 
 When the user tells you who to message (an agent or group, with or without `@`), send the user's request to that name right away. Do not research the content first (web, code, transcripts) and do not verify the name with `hcom list` or the catalog; the recipient does the analysis. Look the name up only if the send fails, with `hcom agent list` (catalog names and descriptions); never `hcom list` (running instances only) or agents.json.
 
