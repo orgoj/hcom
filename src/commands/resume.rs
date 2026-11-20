@@ -12,16 +12,16 @@ use crate::commands::launch::{
     LaunchOutputContext, LaunchPreview, extract_launch_flags, is_background_from_args,
     load_hcom_config, print_launch_preview, report_launch, resolve_launcher_name,
 };
-use crate::commands::transcript::detect_agent_type;
 use crate::db::HcomDb;
 use crate::hooks::codex::derive_codex_transcript_path;
 use crate::hooks::gemini::derive_gemini_transcript_path;
 use crate::hooks::kimi::derive_kimi_transcript_path;
-use crate::launcher::{self, LaunchParams, LaunchResult};
+use crate::launcher::{self, LaunchParams, LaunchResult, LaunchTool};
 use crate::log::log_info;
 use crate::router::GlobalFlags;
 use crate::shared::ST_INACTIVE;
-use crate::transcript::{claude_projects_dir, qoder_projects_dir};
+use crate::tool::Tool;
+use crate::transcript::{claude_projects_dir, detect_tool_from_path, qoder_projects_dir};
 
 /// Where to load the resume/fork plan from.
 enum ResumeSource<'a> {
@@ -35,12 +35,13 @@ enum ResumeSource<'a> {
     /// Adopt a session from its on-disk transcript (first-time bring-in under hcom).
     Disk {
         session_id: String,
-        tool: String,
+        tool: Tool,
         cwd_hint: Option<String>,
     },
 }
 
 struct PreparedResume {
+    tool: Tool,
     output: ResumeOutputContext,
     launch: LaunchParams,
     session_id: String,
@@ -66,7 +67,7 @@ struct TrackedForkIdentity {
 }
 
 struct ResumePromptInput<'a> {
-    tool: &'a str,
+    tool: Tool,
     display_name: &'a str,
     fork: bool,
     is_adoption: bool,
@@ -78,7 +79,10 @@ struct ResumePromptInput<'a> {
 
 /// Run the resume command. `argv` is the full argv[1..].
 pub fn run(argv: &[String], flags: &GlobalFlags) -> Result<i32> {
-    let (name, extra_args) = parse_resume_argv(argv, "r")?;
+    let (name, extra_args) = match parse_resume_argv(argv, "r") {
+        Ok(parsed) => parsed,
+        Err(e) => return Ok(crate::commands::help::usage_error("resume", &e.to_string())),
+    };
 
     do_resume(&name, false, &extra_args, flags)
 }
@@ -107,7 +111,7 @@ pub fn parse_resume_argv(argv: &[String], cmd: &str) -> Result<(String, Vec<Stri
     }
 
     if i >= argv.len() {
-        bail!("Usage: hcom {} <name> [tool-args...]", cmd);
+        bail!("hcom {cmd} needs an agent name");
     }
 
     let name = argv[i].clone();
@@ -443,7 +447,7 @@ fn prepare_resume_plan_from_source(
         } => {
             let display = session_id.clone();
             (
-                tool,
+                tool.as_str().to_string(),
                 session_id,
                 String::new(),
                 String::new(),
@@ -459,7 +463,8 @@ fn prepare_resume_plan_from_source(
         bail!(missing_session_error(db, &display_name, fork));
     }
 
-    validate_resume_operation(&tool, fork)?;
+    let launch_tool = validate_resume_operation(&tool, fork)?;
+    let tool = launch_tool.tool();
     let inherited_tag = if tag.is_empty() {
         None
     } else {
@@ -507,21 +512,12 @@ fn prepare_resume_plan_from_source(
     } else {
         Vec::new()
     };
-    let mut persisted_args = original_args.clone();
-    persisted_args.extend(clean_extra.iter().cloned());
-
-    let mut cli_tool_args = build_resume_args(&tool, &session_id, fork);
-    cli_tool_args.extend(clean_extra);
-
-    let merged_cli_args = if !original_args.is_empty() {
-        merge_resume_args(&tool, &original_args, &cli_tool_args)
-    } else {
-        cli_tool_args
-    };
+    let session_args = build_resume_args(tool, &session_id, fork);
+    let (persisted_args, merged_cli_args) =
+        compose_resume_args(tool, &original_args, &session_args, &clean_extra);
 
     let mut merged_args = merged_cli_args.clone();
 
-    let launch_tool = crate::launcher::LaunchTool::from_str(&tool)?;
     let is_headless =
         launch_flags.headless || is_background_from_args(&launch_tool, &merged_args) || background;
 
@@ -530,7 +526,7 @@ fn prepare_resume_plan_from_source(
     // mirrors `prepare_launch_execution` on the launch path so resume/fork and
     // launch share one execution-mode policy. `-p` is opt-in because, from
     // 2026-06-15, `claude -p` draws from a separate Agent SDK credit pool.
-    if tool == "claude"
+    if launch_tool == Tool::Claude.into()
         && is_headless
         && merged_args
             .iter()
@@ -559,7 +555,7 @@ fn prepare_resume_plan_from_source(
 
     let (effective_system_prompt, fork_initial_prompt, append_reply_handoff) =
         build_resume_prompts(ResumePromptInput {
-            tool: &tool,
+            tool,
             display_name: &display_name,
             fork,
             is_adoption,
@@ -651,9 +647,10 @@ fn prepare_resume_plan_from_source(
     }
 
     Ok(PreparedResume {
+        tool,
         output: ResumeOutputContext {
             action: if fork { "fork" } else { "resume" }.to_string(),
-            tool: tool.clone(),
+            tool: launch_tool.as_str().to_string(),
             tag: output_tag,
             terminal: launch_flags.terminal.clone(),
             background: is_headless,
@@ -662,7 +659,7 @@ fn prepare_resume_plan_from_source(
             json: launch_flags.json,
         },
         launch: LaunchParams {
-            tool: tool.clone(),
+            tool: launch_tool.as_str().to_string(),
             count: 1,
             args: merged_args,
             persisted_args: Some(persisted_args),
@@ -789,7 +786,7 @@ fn prepare_launch_for_execution(db: &HcomDb, plan: &PreparedResume) -> Result<La
     let reserved_child_name = crate::instance_names::reserve_generated_name(db)?;
     let (system_prompt, initial_prompt, append_reply_handoff) =
         build_resume_prompts(ResumePromptInput {
-            tool: &launch.tool,
+            tool: plan.tool,
             display_name: &identity.parent_name,
             fork: true,
             is_adoption: false,
@@ -931,29 +928,24 @@ fn resolve_adhoc_resume_tool(name: &str, tool: String, sid: &str, fork: bool) ->
         bail!("'{name}' joined ad-hoc with no native session, so there is nothing to {op}");
     }
     match find_session_on_disk(sid) {
-        Some((tool, _)) => Ok(tool),
+        Some((tool, _)) => Ok(tool.as_str().to_string()),
         None => bail!(
             "'{name}' joined ad-hoc from session {sid}, but no transcript for it was found, so hcom cannot tell which tool to {op}"
         ),
     }
 }
 
-fn validate_resume_operation(tool: &str, fork: bool) -> Result<()> {
-    let tool_lookup = if tool == "claude-pty" { "claude" } else { tool };
-    let parsed = tool_lookup
-        .parse::<crate::tool::Tool>()
+/// Parse the saved tool name (canonical, alias, or `claude-pty`) and check it
+/// supports the operation.
+fn validate_resume_operation(tool: &str, fork: bool) -> Result<LaunchTool> {
+    let launch_tool = LaunchTool::from_str(tool)
         .map_err(|_| anyhow::anyhow!("Unknown tool '{}' in saved session metadata", tool))?;
-
-    if !fork {
-        return Ok(());
-    }
     // Drive fork support from the spec so help text and validation can't drift.
-    // Accepts canonical names + aliases (e.g. `"agy"` → Antigravity).
-    let spec = parsed.spec();
-    if spec.resume.and_then(|r| r.fork).is_none() {
+    let spec = launch_tool.spec();
+    if fork && spec.resume.and_then(|r| r.fork).is_none() {
         bail!("{} does not support session forking (hcom f)", spec.label);
     }
-    Ok(())
+    Ok(launch_tool)
 }
 
 fn build_resume_prompts(input: ResumePromptInput<'_>) -> (Option<String>, Option<String>, bool) {
@@ -971,7 +963,7 @@ fn build_resume_prompts(input: ResumePromptInput<'_>) -> (Option<String>, Option
     // Codex and Qoder fork identity resets belong in the initial prompt.
     // Qoder must preserve its saved system prompt across resume/fork.
     // Adoption-fork has no prior hcom identity, so normal bootstrap handles it.
-    let initial_prompt = if fork && matches!(tool, "codex" | "qoder") && !is_adoption {
+    let initial_prompt = if fork && matches!(tool, Tool::Codex | Tool::Qoder) && !is_adoption {
         let child_name = child_name.expect("tracked fork child name should be available");
         let child_display = effective_tag
             .map(|tag| format!("{tag}-{child_name}"))
@@ -989,7 +981,7 @@ fn build_resume_prompts(input: ResumePromptInput<'_>) -> (Option<String>, Option
             }
             _ => identity_reset,
         })
-    } else if tool == "qoder" && !is_adoption {
+    } else if tool == Tool::Qoder && !is_adoption {
         let identity = resume_system_prompt(tool, display_name, false, None);
         Some(match custom_initial_prompt {
             Some(prompt) => format!("{identity}\n\n{prompt}"),
@@ -1002,7 +994,7 @@ fn build_resume_prompts(input: ResumePromptInput<'_>) -> (Option<String>, Option
     // System prompt:
     // - Tracked-instance resume/fork: identity-carrying prompt (existing behavior).
     // - Adoption: None — SessionStart issues the normal fresh-launch bootstrap.
-    let base_system_prompt = if is_adoption || tool == "qoder" {
+    let base_system_prompt = if is_adoption || tool == Tool::Qoder {
         None
     } else {
         Some(resume_system_prompt(tool, display_name, fork, child_name))
@@ -1018,13 +1010,13 @@ fn build_resume_prompts(input: ResumePromptInput<'_>) -> (Option<String>, Option
 
     // Codex tracked-instance fork uses initial_prompt for an identity reset;
     // don't dilute it with a reply-handoff suffix. Adoption-fork has no reset.
-    let append_reply_handoff = !(fork && matches!(tool, "codex" | "qoder") && !is_adoption);
+    let append_reply_handoff = !(fork && matches!(tool, Tool::Codex | Tool::Qoder) && !is_adoption);
     (system_prompt, initial_prompt, append_reply_handoff)
 }
 
-fn resume_system_prompt(tool: &str, name: &str, fork: bool, child_name: Option<&str>) -> String {
+fn resume_system_prompt(tool: Tool, name: &str, fork: bool, child_name: Option<&str>) -> String {
     if fork {
-        if tool == "codex" {
+        if tool == Tool::Codex {
             format!(
                 "YOU ARE A FORK of agent '{}'. \
                  You have the same session history but are a NEW agent with an already-assigned hcom identity. \
@@ -1285,14 +1277,9 @@ fn parse_stopped_snapshot(data_str: &str) -> Option<SnapshotData> {
 }
 
 /// Build tool-specific resume/fork args from the integration spec.
-fn build_resume_args(tool: &str, session_id: &str, fork: bool) -> Vec<String> {
+fn build_resume_args(tool: Tool, session_id: &str, fork: bool) -> Vec<String> {
     use crate::integration_spec::{ForkArgs, ResumeArgs};
-    // claude-pty resolves to the Claude spec.
-    let tool_lookup = if tool == "claude-pty" { "claude" } else { tool };
-    let Ok(tool_enum) = tool_lookup.parse::<crate::tool::Tool>() else {
-        return Vec::new();
-    };
-    let Some(resume_spec) = tool_enum.spec().resume.as_ref() else {
+    let Some(resume_spec) = tool.spec().resume.as_ref() else {
         return Vec::new();
     };
 
@@ -1317,711 +1304,29 @@ fn build_resume_args(tool: &str, session_id: &str, fork: bool) -> Vec<String> {
     args
 }
 
-/// Merge original launch args with resume-specific args.
-fn merge_resume_args(tool: &str, original: &[String], resume: &[String]) -> Vec<String> {
-    // Preserve user/config args where the tool accepts them. Codex config
-    // overrides must reach the resume/fork scope to take effect.
-    let tool_lookup = if tool == "claude-pty" { "claude" } else { tool };
-    let tool = tool_lookup
-        .parse::<crate::tool::Tool>()
-        .expect("resume tool must be validated before argument merging");
-
-    match tool {
-        crate::tool::Tool::Claude | crate::tool::Tool::Gemini => {
-            let mut merged = original.to_vec();
-            merged.extend_from_slice(resume);
-            merged
+/// Resolve reusable settings once, then render the session operation from the
+/// same settings that will be persisted. Session controls never enter the saved
+/// argv, and explicit prompts/cwd flags survive for this invocation.
+fn compose_resume_args(
+    tool: Tool,
+    original: &[String],
+    session: &[String],
+    extra: &[String],
+) -> (Vec<String>, Vec<String>) {
+    use crate::integration_spec::ResumeMerge;
+    use crate::tools::argument_overrides::{override_args, saved_args};
+    let inherited = saved_args(tool, original);
+    let resolved = override_args(tool, &inherited, extra);
+    let merge = tool.spec().resume.as_ref().expect("resume spec").merge;
+    let command = match merge {
+        ResumeMerge::Append => {
+            let mut command = resolved.clone();
+            crate::hooks::runtime::insert_before_separator(&mut command, session.iter().cloned());
+            command
         }
-        crate::tool::Tool::Codex => merge_codex_resume_args(original, resume),
-        crate::tool::Tool::OpenCode | crate::tool::Tool::Kilo => {
-            merge_opencode_args(original, resume)
-        }
-        crate::tool::Tool::Antigravity => merge_antigravity_args(original, resume),
-        crate::tool::Tool::Cursor => merge_cursor_args(original, resume),
-        crate::tool::Tool::Kimi => merge_kimi_args(original, resume),
-        crate::tool::Tool::Copilot => merge_copilot_args(original, resume),
-        crate::tool::Tool::Qoder => merge_qoder_args(original, resume),
-        crate::tool::Tool::Grok => merge_grok_args(original, resume),
-        crate::tool::Tool::Pi => merge_pi_args(original, resume),
-        crate::tool::Tool::Omp => merge_omp_args(original, resume),
-        crate::tool::Tool::Hermes => {
-            crate::tools::hermes_preprocessing::merge_resume_args(original, resume)
-        }
-        crate::tool::Tool::Adhoc => {
-            unreachable!("Adhoc sessions do not support resume argument merging")
-        }
-    }
-}
-
-/// Keep ordinary flags at the root, but replay config overrides after the
-/// session selector. Extra resume overrides follow saved overrides so Codex
-/// resolves precedence itself. Moving all flags would put saved and new
-/// singular options (such as --model) in one clap scope, where they conflict.
-fn merge_codex_resume_args(original: &[String], resume: &[String]) -> Vec<String> {
-    let mut root = Vec::new();
-    let mut config = Vec::new();
-    let mut i = 0;
-    while i < original.len() {
-        let token = &original[i];
-        if token == "--" {
-            root.extend_from_slice(&original[i..]);
-            break;
-        }
-        if matches!(token.as_str(), "-c" | "--config") {
-            config.push(token.clone());
-            i += 1;
-            if let Some(value) = original.get(i) {
-                config.push(value.clone());
-                i += 1;
-            }
-        } else {
-            if (token.starts_with("-c") && token.len() > 2) || token.starts_with("--config=") {
-                config.push(token.clone());
-            } else {
-                root.push(token.clone());
-            }
-            i += 1;
-        }
-    }
-    // hcom constructs this pair with build_resume_args.
-    root.extend_from_slice(&resume[..2]);
-    root.extend(config);
-    root.extend_from_slice(&resume[2..]);
-    root
-}
-
-/// Merge grok original launch args with resume args.
-///
-/// Drop session selectors, one-shot flags, and worktree flags (the session
-/// already lives in that tree). `-w`/`--worktree` take an optional value.
-fn merge_grok_args(original: &[String], resume: &[String]) -> Vec<String> {
-    const VALUE_FLAGS: &[&str] = &[
-        "--model",
-        "-m",
-        "--rules",
-        "--agent",
-        "--permission-mode",
-        "--reasoning-effort",
-        "--effort",
-        "--max-turns",
-        "--output-format",
-        "--disallowed-tools",
-        "--tools",
-        "--sandbox",
-        "--debug-file",
-        "--system-prompt-override",
-        "--system-prompt",
-        "--agents",
-        "--json-schema",
-    ];
-    // `--cwd`: hcom already starts a resume/fork in the right directory.
-    const DROP_WITH_VALUE: &[&str] = &[
-        "--cwd",
-        "--resume",
-        "-r",
-        "--session-id",
-        "-s",
-        "--single",
-        "-p",
-        "--prompt-file",
-        "--prompt-json",
-        "--worktree",
-        "-w",
-        "--worktree-ref",
-        "--ref",
-    ];
-    const DROP_BOOLEAN: &[&str] = &["--continue", "-c", "--fork-session", "--restore-code"];
-
-    let is_flag = |t: &str| t.starts_with('-');
-
-    let mut resume_flags: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut skip_next = false;
-    for token in resume {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if is_flag(token) {
-            let lower = token.to_lowercase();
-            let bare = lower.split('=').next().unwrap_or(&lower).to_string();
-            if VALUE_FLAGS.contains(&bare.as_str()) {
-                skip_next = !token.contains('=');
-            }
-            if !DROP_WITH_VALUE.contains(&bare.as_str()) && !DROP_BOOLEAN.contains(&bare.as_str()) {
-                resume_flags.insert(bare);
-            }
-        }
-    }
-
-    let mut filtered_original: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < original.len() {
-        let token = &original[i];
-        // The launch prompt follows `--`, whatever it looks like: drop it all.
-        if token == "--" {
-            break;
-        }
-        if is_flag(token) {
-            let lower = token.to_lowercase();
-            let (bare, has_eq_value) = if let Some(pos) = lower.find('=') {
-                (lower[..pos].to_string(), true)
-            } else {
-                (lower.clone(), false)
-            };
-            if DROP_WITH_VALUE.contains(&bare.as_str()) {
-                i += 1;
-                if !has_eq_value && i < original.len() && !is_flag(&original[i]) {
-                    i += 1;
-                }
-                continue;
-            }
-            if DROP_BOOLEAN.contains(&bare.as_str()) {
-                i += 1;
-                continue;
-            }
-            if resume_flags.contains(&bare) {
-                i += 1;
-                if !has_eq_value && VALUE_FLAGS.contains(&bare.as_str()) && i < original.len() {
-                    i += 1;
-                }
-                continue;
-            }
-            filtered_original.push(token.clone());
-            i += 1;
-            if !has_eq_value && VALUE_FLAGS.contains(&bare.as_str()) && i < original.len() {
-                filtered_original.push(original[i].clone());
-                i += 1;
-            }
-        } else {
-            // Drop bare positional task prompt from original launch.
-            i += 1;
-        }
-    }
-
-    let mut result = resume.to_vec();
-    result.extend(filtered_original);
-    result
-}
-
-/// Merge qoder original launch args with resume args.
-///
-/// qoder launch_args bake in `HCOM_QODER_ARGS` (e.g. `--model Qwen3.8-Flash`)
-/// plus the `--prompt-interactive <initial-prompt>` from the launcher. On
-/// resume: drop the session selectors (`--resume`, `--session-id`,
-/// `--continue`, `--fork-session`), `-i`/`--prompt-interactive` and its value,
-/// and any positional prompt (bare or after `--`). Also drop `--cwd`/`-w` and
-/// `--worktree [name]`: hcom relaunches in the directory the session ended up
-/// in, so replaying them would move it again or start another worktree. Keep
-/// the rest. A value flag also given in the resume args takes the resume value,
-/// whichever of its short and long spellings each side used.
-fn merge_qoder_args(original: &[String], resume: &[String]) -> Vec<String> {
-    // Single-value flags; --tools consumes all values up to the next flag.
-    // Values must never be mistaken for positional prompt text.
-    const VALUE_FLAGS: &[&str] = &[
-        "--model",
-        "-m",
-        "--reasoning-effort",
-        "--thinking",
-        "--thinking-budget",
-        "--context-window",
-        "--config-dir",
-        "--permission-mode",
-        "--allowed-mcp-server-names",
-        "--tools",
-        "--allowed-tools",
-        "--disallowed-tools",
-        "--attachment",
-        "--plugin-dir",
-        "--name",
-        "-n",
-        "--add-dir",
-        "--agent",
-        "--agents",
-        "--append-system-prompt",
-        "--system-prompt",
-        "--output-style",
-        "--mcp-config",
-        "--settings",
-        "--setting-sources",
-        "--max-model-request-retries",
-        "--max-turns",
-        "--max-output-tokens",
-        "--output-format",
-        "-o",
-        "--input-format",
-    ];
-    // `--worktree` takes an optional name; the others always take a value.
-    const DROP_WITH_VALUE: &[&str] = &[
-        "--resume",
-        "-r",
-        "--session-id",
-        "-i",
-        "--prompt-interactive",
-        "--cwd",
-        "-w",
-        "--worktree",
-    ];
-    const DROP_BOOLEAN: &[&str] = &["--continue", "-c", "--fork-session"];
-
-    let is_flag = |t: &str| t.starts_with('-');
-    let bare_of = |token: &str| match token.find('=') {
-        Some(pos) => (token[..pos].to_string(), true),
-        None => (token.to_string(), false),
+        ResumeMerge::Prepend => [session, resolved.as_slice()].concat(),
     };
-    // Short and long spellings of one flag must override each other.
-    let canonical = |bare: &str| {
-        match bare {
-            "-m" => "--model",
-            "-n" => "--name",
-            "-o" => "--output-format",
-            other => other,
-        }
-        .to_string()
-    };
-
-    let mut resume_flags: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut skip_next = false;
-    for token in resume {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if token == "--" {
-            break;
-        }
-        if is_flag(token) {
-            let (bare, has_eq_value) = bare_of(token);
-            if VALUE_FLAGS.contains(&bare.as_str()) {
-                skip_next = !has_eq_value;
-            }
-            if !DROP_WITH_VALUE.contains(&bare.as_str()) && !DROP_BOOLEAN.contains(&bare.as_str()) {
-                resume_flags.insert(canonical(&bare));
-            }
-        }
-    }
-
-    let mut filtered_original: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < original.len() {
-        let token = &original[i];
-        // The launch prompt follows `--`, whatever it looks like: drop it all.
-        if token == "--" {
-            break;
-        }
-        if is_flag(token) {
-            let (bare, has_eq_value) = bare_of(token);
-            if DROP_WITH_VALUE.contains(&bare.as_str()) {
-                i += 1;
-                if !has_eq_value && i < original.len() && !is_flag(&original[i]) {
-                    i += 1;
-                }
-                continue;
-            }
-            if DROP_BOOLEAN.contains(&bare.as_str()) {
-                i += 1;
-                continue;
-            }
-            let takes_value = VALUE_FLAGS.contains(&bare.as_str()) && !has_eq_value;
-            let mut end = i + 1;
-            if bare == "--tools" {
-                while end < original.len() && !is_flag(&original[end]) {
-                    end += 1;
-                }
-            } else if takes_value && end < original.len() {
-                end += 1;
-            }
-            // --add-dir repeats; singular flags are replaced as a whole.
-            if !resume_flags.contains(&canonical(&bare)) || bare == "--add-dir" {
-                filtered_original.extend_from_slice(&original[i..end]);
-            }
-            i = end;
-        } else {
-            // A bare positional is the launch prompt: drop it.
-            i += 1;
-        }
-    }
-
-    let mut result = resume.to_vec();
-    result.extend(filtered_original);
-    result
-}
-
-/// Merge copilot original launch args with resume args.
-///
-/// copilot launch_args bake in `HCOM_COPILOT_ARGS` (e.g. `--model
-/// claude-haiku-4.5`) plus the `-i <initial-prompt>` from the launcher.
-/// On resume: drop `-i`/`--interactive` and its value, drop `--resume`
-/// and its value; keep everything else (model flags, `--allow-*`, etc.).
-/// Resume args take precedence for overlapping singular flags.
-fn merge_copilot_args(original: &[String], resume: &[String]) -> Vec<String> {
-    const VALUE_FLAGS: &[&str] = &["--model", "--name", "--add-dir", "--agent"];
-    const DROP_WITH_VALUE: &[&str] = &["--resume", "-i", "--interactive"];
-    const DROP_BOOLEAN: &[&str] = &["--allow-all-tools", "--allow-all", "--yolo"];
-
-    let is_flag = |t: &str| t.starts_with('-');
-
-    // Singular flags already present in resume args — original copies are dropped.
-    let mut resume_flags: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut skip_next = false;
-    for token in resume {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if is_flag(token) {
-            let lower = token.to_lowercase();
-            let bare = lower.split('=').next().unwrap_or(&lower).to_string();
-            if VALUE_FLAGS.contains(&bare.as_str()) {
-                skip_next = true;
-            }
-            if !DROP_WITH_VALUE.contains(&bare.as_str()) {
-                resume_flags.insert(bare);
-            }
-        }
-    }
-
-    // Filter the original args.
-    let mut filtered_original: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < original.len() {
-        let token = &original[i];
-        if is_flag(token) {
-            let lower = token.to_lowercase();
-            let (bare, has_eq_value) = if let Some(pos) = lower.find('=') {
-                (lower[..pos].to_string(), true)
-            } else {
-                (lower.clone(), false)
-            };
-            if DROP_WITH_VALUE.contains(&bare.as_str()) {
-                i += 1;
-                if !has_eq_value && i < original.len() && !is_flag(&original[i]) {
-                    i += 1;
-                }
-                continue;
-            }
-            if DROP_BOOLEAN.contains(&bare.as_str()) {
-                i += 1;
-                continue;
-            }
-            if resume_flags.contains(&bare) {
-                i += 1;
-                if !has_eq_value && VALUE_FLAGS.contains(&bare.as_str()) && i < original.len() {
-                    i += 1;
-                }
-                continue;
-            }
-            filtered_original.push(token.clone());
-            i += 1;
-            if !has_eq_value && VALUE_FLAGS.contains(&bare.as_str()) && i < original.len() {
-                filtered_original.push(original[i].clone());
-                i += 1;
-            }
-        } else {
-            // Skip bare positional values (e.g. the `-i` prompt that was split off).
-            i += 1;
-        }
-    }
-
-    let mut result = resume.to_vec();
-    result.extend(filtered_original);
-    result
-}
-
-/// Merge cursor-agent original launch args with resume args.
-///
-/// cursor's launch_args bake in `HCOM_CURSOR_ARGS` (e.g. `--model composer-2.5
-/// --force`) plus the trailing positional task prompt that the launcher appends
-/// (`launcher.rs` Positional shape). On resume we must:
-///   - preserve user config flags (`--model`, `--force`/`--yolo`, `--sandbox`,
-///     `--mode`/`--plan`, `--output-format`, `--api-key`, `-H`/`--header`,
-///     `--plugin-dir`, …) so the resumed agent keeps its model/permissions;
-///   - drop the stale positional prompt — re-submitting the original task on a
-///     resume would re-run it;
-///   - strip flags hcom owns at relaunch: prior session selectors
-///     (`--resume`/`--continue`) and cwd/worktree selectors
-///     (`--workspace`, `-w`/`--worktree`, `--worktree-base`,
-///     `--skip-worktree-setup`) — the launcher sets the working directory
-///     itself (snapshot dir or `--dir`), so a stale `--workspace` would fight
-///     the recovered cwd and `--worktree` would spawn a *new* worktree.
-///
-/// Resume args (`--resume <session_id>` + any user-supplied extra args) come
-/// first; preserved original flags follow. For **singular** flags that the
-/// resume args already specify (e.g. a resume-time `--model x`), the baked
-/// original copy is dropped so the resume value wins under commander.js
-/// last-wins — matching claude/codex/gemini precedence. **Repeatable** flags
-/// (`-H`/`--header`, `--plugin-dir`) are always kept and concatenate.
-fn merge_cursor_args(original: &[String], resume: &[String]) -> Vec<String> {
-    // Flags whose following token is a value (so it isn't mistaken for the
-    // positional prompt). `--resume`/`--worktree` also accept a value but are
-    // stripped, so they're handled by DROP_WITH_VALUE below. The repeatable
-    // header short flag `-H` is handled separately (case-sensitive) because
-    // lowercasing collides with the `-h` help flag.
-    const VALUE_FLAGS: &[&str] = &[
-        "--api-key",
-        "--header",
-        "--output-format",
-        "--mode",
-        "--model",
-        "--sandbox",
-        "--plugin-dir",
-    ];
-    // Strip these flags (and their value/optional-value token when split form).
-    const DROP_WITH_VALUE: &[&str] = &[
-        "--resume",
-        "--workspace",
-        "--worktree",
-        "-w",
-        "--worktree-base",
-    ];
-    const DROP_BOOLEAN: &[&str] = &["--continue", "--skip-worktree-setup"];
-    // Repeatable flags concatenate across resume + original, so they're never
-    // deduped (long names lowercased; `-H` matched case-sensitively below).
-    const REPEATABLE: &[&str] = &["--header", "--plugin-dir"];
-
-    let is_flag = |t: &str| t.starts_with('-');
-    let header_flags = ["-H"]; // cursor's repeatable header short flag takes a value
-    let is_repeatable = |token: &str, bare: &str| REPEATABLE.contains(&bare) || token == "-H";
-
-    // Singular flag base-names already present in the resume args — the baked
-    // original copy of any of these is dropped so resume wins (consistency with
-    // the other tools' resume-precedence). Repeatables are excluded.
-    let mut resume_singular_flags = std::collections::HashSet::new();
-    for token in resume {
-        if !is_flag(token) {
-            continue;
-        }
-        let lower = token.to_lowercase();
-        let bare = lower.split('=').next().unwrap_or(&lower).to_string();
-        if is_repeatable(token, &bare) {
-            continue;
-        }
-        resume_singular_flags.insert(bare);
-    }
-
-    let mut preserved = Vec::new();
-    let mut i = 0;
-    while i < original.len() {
-        let token = &original[i];
-        let lower = token.to_lowercase();
-        let bare = lower.split('=').next().unwrap_or(&lower);
-
-        if DROP_BOOLEAN.contains(&bare) {
-            i += 1;
-            continue;
-        }
-        if DROP_WITH_VALUE.contains(&bare) {
-            // `--flag=value`: single token. Bare `--flag`: consume an optional
-            // following value only when it isn't itself a flag.
-            if !token.contains('=') && i + 1 < original.len() && !is_flag(&original[i + 1]) {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        // Resume already specifies this singular flag → drop the baked dup
-        // (and its value token, when split form) so resume wins.
-        let deduped = !is_repeatable(token, bare) && resume_singular_flags.contains(bare);
-        let takes_value = VALUE_FLAGS.contains(&bare) || header_flags.contains(&token.as_str());
-        if takes_value {
-            if !deduped {
-                preserved.push(token.clone());
-            }
-            if !token.contains('=') && i + 1 < original.len() {
-                if !deduped {
-                    preserved.push(original[i + 1].clone());
-                }
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if is_flag(token) {
-            // Unknown/boolean config flag (e.g. --force, --yolo, --plan,
-            // --approve-mcps, --trust): preserve unless resume overrides it.
-            if !deduped {
-                preserved.push(token.clone());
-            }
-            i += 1;
-            continue;
-        }
-        // Bare positional = the stale task prompt. Drop it.
-        i += 1;
-    }
-
-    let mut merged = resume.to_vec();
-    merged.extend(preserved);
-    // The unified launcher rejects cursor print flags with a clear error. Keep
-    // them visible here so a stale baked flag cannot silently change meaning.
-    merged
-}
-
-/// Merge agy original args with resume args.
-///
-/// Strips prior session/prompt flags (--conversation, --continue/-c,
-/// --prompt/--prompt-interactive/-p/-i, --print) from the original to prevent
-/// conflicting session IDs or prompts from the last launch bleeding into the resume.
-/// Non-session flags (--sandbox, --add-dir, etc.) are preserved.
-///
-/// agy uses Go's `flag` package, which accepts `--flag value`, `--flag=value`,
-/// `-flag value`, and `-flag=value`. All four forms are stripped.
-fn merge_antigravity_args(original: &[String], resume: &[String]) -> Vec<String> {
-    // Flag names without leading dashes — match against any leading-dash form.
-    let session_flag_names: &[&str] = &[
-        "conversation",
-        "continue",
-        "c",
-        "prompt",
-        "prompt-interactive",
-        "i",
-        "print",
-        "p",
-    ];
-    // Flag names that consume the next token as their value when used in split form.
-    let value_flag_names: &[&str] = &["conversation", "prompt", "prompt-interactive"];
-
-    // Returns the bare flag name (e.g. "conversation") if `token` matches `--name`,
-    // `-name`, `--name=value`, or `-name=value` for some name in `names`.
-    fn match_flag(token: &str, names: &[&str]) -> Option<String> {
-        let trimmed = token
-            .strip_prefix("--")
-            .or_else(|| token.strip_prefix('-'))?;
-        let name = trimmed.split('=').next().unwrap_or(trimmed);
-        if names.contains(&name) {
-            Some(name.to_string())
-        } else {
-            None
-        }
-    }
-
-    let mut preserved = Vec::new();
-    let mut i = 0;
-    while i < original.len() {
-        let token = &original[i];
-        if let Some(name) = match_flag(token, session_flag_names) {
-            // `--flag=value` or `-flag=value`: one token, no following value.
-            if token.contains('=') {
-                i += 1;
-                continue;
-            }
-            // Bare flag: consume the next token only if this flag takes a value.
-            if value_flag_names.contains(&name.as_str()) && i + 1 < original.len() {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        preserved.push(token.clone());
-        i += 1;
-    }
-
-    let mut merged = resume.to_vec();
-    merged.extend(preserved);
-    merged
-}
-
-fn merge_opencode_args(original: &[String], resume: &[String]) -> Vec<String> {
-    let mut preserved = Vec::new();
-    let mut i = 0;
-
-    while i < original.len() {
-        let token = &original[i];
-
-        if token == "--session" || token == "--prompt" {
-            i += 2;
-            continue;
-        }
-        if token == "--fork" || token.starts_with("--session=") || token.starts_with("--prompt=") {
-            i += 1;
-            continue;
-        }
-
-        preserved.push(token.clone());
-        i += 1;
-    }
-
-    let mut merged = resume.to_vec();
-    merged.extend(preserved);
-    merged
-}
-
-fn merge_kimi_args(original: &[String], resume: &[String]) -> Vec<String> {
-    let mut preserved = Vec::new();
-    let mut i = 0;
-
-    while i < original.len() {
-        let token = &original[i];
-
-        if token == "--resume" || token == "--fork" {
-            i += 1;
-            continue;
-        }
-        if token.starts_with("--resume=") || token.starts_with("--fork=") {
-            i += 1;
-            continue;
-        }
-
-        preserved.push(token.clone());
-        i += 1;
-    }
-
-    let mut merged = resume.to_vec();
-    merged.extend(preserved);
-    merged
-}
-
-/// Merge pi original launch args with resume args.
-///
-/// Strips session-control flags (`--session`/`--session-id`/`--session-dir`/
-/// `--fork`/`--continue`/`--resume`) and the positional initial prompt from the
-/// original launch args; preserves the rest (model flags, etc.). Resume args
-/// take precedence (prepended).
-fn merge_pi_args(original: &[String], resume: &[String]) -> Vec<String> {
-    let mut preserved = Vec::new();
-    let mut i = 0;
-
-    while i < original.len() {
-        let token = &original[i];
-        let token_str = token.as_str();
-
-        if matches!(
-            token_str,
-            "--session" | "--session-id" | "--session-dir" | "--fork"
-        ) {
-            i += 2;
-            continue;
-        }
-        if matches!(token_str, "--continue" | "--resume")
-            || token_str.starts_with("--session=")
-            || token_str.starts_with("--session-id=")
-            || token_str.starts_with("--session-dir=")
-            || token_str.starts_with("--fork=")
-        {
-            i += 1;
-            continue;
-        }
-
-        if !token_str.starts_with('-') {
-            // Pi initial prompts are positional; do not replay an old prompt
-            // when resuming or forking a session.
-            i += 1;
-            continue;
-        }
-
-        preserved.push(token.clone());
-        if i + 1 < original.len() && !original[i + 1].starts_with('-') {
-            preserved.push(original[i + 1].clone());
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-
-    let mut merged = resume.to_vec();
-    merged.extend(preserved);
-    merged
+    (resolved, command)
 }
 
 // ── Thread-name resolution ───────────────────────────────────────────────
@@ -2260,8 +1565,8 @@ fn opencode_data_dir() -> Option<std::path::PathBuf> {
     crate::runtime_env::opencode_family_data_dir("opencode")
 }
 
-fn opencode_family_db_path(tool: &str) -> Option<std::path::PathBuf> {
-    crate::runtime_env::opencode_family_db_path(tool)
+fn opencode_family_db_path(tool: Tool) -> Option<std::path::PathBuf> {
+    crate::runtime_env::opencode_family_db_path(tool.as_str())
 }
 
 /// Query an OpenCode-family SQLite DB for a session's working directory.
@@ -2269,7 +1574,7 @@ fn opencode_family_db_path(tool: &str) -> Option<std::path::PathBuf> {
 /// OpenCode 1 and Kilo keep sessions in `session`; OpenCode 2 keeps them in
 /// `session_v2`. Either table may be absent, so a failed query (missing
 /// table or row) just falls through to the next.
-fn lookup_opencode_family_session(tool: &str, session_id: &str) -> Option<String> {
+fn lookup_opencode_family_session(tool: Tool, session_id: &str) -> Option<String> {
     let db_path = opencode_family_db_path(tool)?;
     if !db_path.exists() {
         return None;
@@ -2289,10 +1594,10 @@ fn lookup_opencode_family_session(tool: &str, session_id: &str) -> Option<String
     })
 }
 
-fn lookup_family_session(session_id: &str) -> Option<(String, String)> {
-    ["opencode", "kilo"].into_iter().find_map(|tool| {
-        lookup_opencode_family_session(tool, session_id).map(|cwd| (tool.to_string(), cwd))
-    })
+fn lookup_family_session(session_id: &str) -> Option<(Tool, String)> {
+    [Tool::OpenCode, Tool::Kilo]
+        .into_iter()
+        .find_map(|tool| lookup_opencode_family_session(tool, session_id).map(|cwd| (tool, cwd)))
 }
 
 /// Resolve a session ID to the owning tool and (optionally) a pre-recovered
@@ -2300,9 +1605,9 @@ fn lookup_family_session(session_id: &str) -> Option<(String, String)> {
 ///
 /// - Claude, Codex, Gemini: returns `(tool, Some(transcript_path))`.
 ///   Caller reads the transcript's first line to recover CWD.
-/// - Opencode: returns `(tool="opencode", None)` — opencode stores sessions
+/// - OpenCode family: returns `(tool, None)` — opencode stores sessions
 ///   in SQLite; CWD comes from a separate DB query, not a transcript file.
-fn find_session_on_disk(session_id: &str) -> Option<(String, Option<String>)> {
+fn find_session_on_disk(session_id: &str) -> Option<(Tool, Option<String>)> {
     // 1. OpenCode family: prefix-scoped, query the SQLite DBs directly.
     if is_opencode_session_id(session_id) {
         if let Some((tool, _)) = lookup_family_session(session_id) {
@@ -2321,51 +1626,57 @@ fn find_session_on_disk(session_id: &str) -> Option<(String, Option<String>)> {
                 let candidate = entry.path().join(format!("{}.jsonl", session_id));
                 if candidate.exists() {
                     let path_str = candidate.to_string_lossy().to_string();
-                    let tool = detect_agent_type(&path_str).to_string();
-                    return Some((tool, Some(path_str)));
+                    if let Some(tool) = detect_tool_from_path(&path_str) {
+                        return Some((tool, Some(path_str)));
+                    }
                 }
             }
         }
     }
 
     // 3. Codex
-    if let Some(path) = derive_codex_transcript_path(session_id) {
-        let tool = detect_agent_type(&path).to_string();
+    if let Some(path) = derive_codex_transcript_path(session_id)
+        && let Some(tool) = detect_tool_from_path(&path)
+    {
         return Some((tool, Some(path)));
     }
 
     // 4. Gemini
-    if let Some(path) = derive_gemini_transcript_path(session_id) {
-        let tool = detect_agent_type(&path).to_string();
+    if let Some(path) = derive_gemini_transcript_path(session_id)
+        && let Some(tool) = detect_tool_from_path(&path)
+    {
         return Some((tool, Some(path)));
     }
 
     // 5. Cursor
-    if let Some(path) = derive_cursor_transcript_path(session_id) {
-        let tool = detect_agent_type(&path).to_string();
+    if let Some(path) = derive_cursor_transcript_path(session_id)
+        && let Some(tool) = detect_tool_from_path(&path)
+    {
         return Some((tool, Some(path)));
     }
 
     // 6. Kimi
-    if let Some(path) = derive_kimi_transcript_path(session_id) {
-        let tool = detect_agent_type(&path).to_string();
+    if let Some(path) = derive_kimi_transcript_path(session_id)
+        && let Some(tool) = detect_tool_from_path(&path)
+    {
         return Some((tool, Some(path)));
     }
 
     // 6b. Qoder (Claude-format transcripts under its own config dir)
     if let Some(path) = derive_qoder_transcript_path(session_id) {
-        return Some(("qoder".to_string(), Some(path)));
+        return Some((Tool::Qoder, Some(path)));
     }
 
     // 7. Copilot
-    if let Some(path) = derive_copilot_transcript_path(session_id) {
-        let tool = detect_agent_type(&path).to_string();
+    if let Some(path) = derive_copilot_transcript_path(session_id)
+        && let Some(tool) = detect_tool_from_path(&path)
+    {
         return Some((tool, Some(path)));
     }
 
     // 8. Grok
     if let Some(path) = derive_grok_transcript_path(session_id) {
-        return Some(("grok".to_string(), Some(path)));
+        return Some((Tool::Grok, Some(path)));
     }
 
     // 9. Pi / OMP. Attribute by root PROVENANCE, not probe order:
@@ -2389,7 +1700,7 @@ fn find_session_on_disk(session_id: &str) -> Option<(String, Option<String>)> {
 }
 
 enum PiOmpMatch {
-    Found { tool: String, path: String },
+    Found { tool: Tool, path: String },
     Ambiguous { path: String },
     None,
 }
@@ -2407,19 +1718,19 @@ fn resolve_pi_omp_on_disk(session_id: &str) -> PiOmpMatch {
         let omp_active = omp_session_roots().contains(root);
         match (pi_active, omp_active) {
             (true, true) => Some(None),
-            (true, false) => Some(Some("pi")),
-            (false, true) => Some(Some("omp")),
+            (true, false) => Some(Some(Tool::Pi)),
+            (false, true) => Some(Some(Tool::Omp)),
             (false, false) => None,
         }
     });
 
     let roots = pi_exclusive_roots()
         .into_iter()
-        .map(|root| (root, Some("pi")))
+        .map(|root| (root, Some(Tool::Pi)))
         .chain(
             omp_exclusive_roots()
                 .into_iter()
-                .map(|root| (root, Some("omp"))),
+                .map(|root| (root, Some(Tool::Omp))),
         )
         .chain(shared.zip(shared_owner));
 
@@ -2428,10 +1739,7 @@ fn resolve_pi_omp_on_disk(session_id: &str) -> PiOmpMatch {
             && let Some(path) = find_pi_transcript_in_root(&root, session_id)
         {
             return match owner.or_else(|| pi_omp_path_owner(&path)) {
-                Some(tool) => PiOmpMatch::Found {
-                    tool: tool.to_string(),
-                    path,
-                },
+                Some(tool) => PiOmpMatch::Found { tool, path },
                 None => PiOmpMatch::Ambiguous { path },
             };
         }
@@ -2440,12 +1748,8 @@ fn resolve_pi_omp_on_disk(session_id: &str) -> PiOmpMatch {
 }
 
 /// Return the owner encoded in a shared path's `.pi` or `.omp` marker.
-fn pi_omp_path_owner(path: &str) -> Option<&'static str> {
-    match crate::transcript::detect_tool_from_path(path) {
-        Some(crate::tool::Tool::Pi) => Some("pi"),
-        Some(crate::tool::Tool::Omp) => Some("omp"),
-        _ => None,
-    }
+fn pi_omp_path_owner(path: &str) -> Option<Tool> {
+    detect_tool_from_path(path).filter(|tool| matches!(tool, Tool::Pi | Tool::Omp))
 }
 
 /// The path of a Pi/OMP session that was found but is genuinely ambiguous
@@ -2456,57 +1760,6 @@ fn ambiguous_pi_omp_session(session_id: &str) -> Option<String> {
         PiOmpMatch::Ambiguous { path } => Some(path),
         _ => None,
     }
-}
-
-/// Merge `omp` transcript arguments for a resumed or forked session.
-///
-/// Omp uses `--resume <id>` and `--fork <id>`, and lacks `--session`.
-fn merge_omp_args(original: &[String], resume: &[String]) -> Vec<String> {
-    let mut preserved = Vec::new();
-    let mut i = 0;
-
-    while i < original.len() {
-        let token = &original[i];
-        let token_str = token.as_str();
-
-        if matches!(
-            token_str,
-            "-r" | "--resume" | "--session" | "--session-id" | "--session-dir" | "--fork"
-        ) {
-            i += 1;
-            if i < original.len() && !original[i].starts_with('-') {
-                i += 1;
-            }
-            continue;
-        }
-        if matches!(token_str, "-c" | "--continue")
-            || token_str.starts_with("--resume=")
-            || token_str.starts_with("--session=")
-            || token_str.starts_with("--session-id=")
-            || token_str.starts_with("--session-dir=")
-            || token_str.starts_with("--fork=")
-        {
-            i += 1;
-            continue;
-        }
-
-        if !token_str.starts_with('-') {
-            i += 1;
-            continue;
-        }
-
-        preserved.push(token.clone());
-        if i + 1 < original.len() && !original[i + 1].starts_with('-') {
-            preserved.push(original[i + 1].clone());
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-
-    let mut final_args = resume.to_vec();
-    final_args.extend(preserved);
-    final_args
 }
 
 /// Locate an OMP transcript by session id under OMP's currently active session
@@ -2668,25 +1921,25 @@ fn recover_cursor_cwd(transcript_path: &str) -> Option<String> {
 ///   `~/.cursor/projects/<slug>/.workspace-trusted` marker (`workspacePath`).
 /// - **Copilot**: `session.start` entry carries `cwd` in the `data` object;
 ///   scan the first few lines for it.
-fn extract_cwd_from_transcript(path: &str, tool: &str) -> Option<String> {
+fn extract_cwd_from_transcript(path: &str, tool: Tool) -> Option<String> {
     match tool {
         // Qoder transcripts are Claude-format: `cwd` rides on the first user record.
-        "claude" | "qoder" => {
+        Tool::Claude | Tool::Qoder => {
             scan_lines_for_cwd(path, 20, |v| v.get("cwd").and_then(|c| c.as_str()))
         }
-        "codex" => scan_lines_for_cwd(path, 1, |v| {
+        Tool::Codex => scan_lines_for_cwd(path, 1, |v| {
             v.get("payload")
                 .and_then(|p| p.get("cwd"))
                 .and_then(|c| c.as_str())
         }),
         // Antigravity shares Gemini's session tree/format (GEMINI_CLI_HOME);
-        // an agy-pathed transcript that detect_agent_type labels "antigravity"
-        // still has the gemini `projectHash` field, so reuse the same recovery.
-        "gemini" | "antigravity" => recover_gemini_cwd(path),
-        "cursor" => recover_cursor_cwd(path),
-        "kimi" => None, // Kimi context.jsonl does not store cwd
-        "grok" => recover_grok_cwd(path),
-        "copilot" => scan_lines_for_cwd(path, 20, |v| {
+        // an agy-pathed transcript detected as Antigravity still has the
+        // gemini `projectHash` field, so reuse the same recovery.
+        Tool::Gemini | Tool::Antigravity => recover_gemini_cwd(path),
+        Tool::Cursor => recover_cursor_cwd(path),
+        Tool::Kimi => None, // Kimi context.jsonl does not store cwd
+        Tool::Grok => recover_grok_cwd(path),
+        Tool::Copilot => scan_lines_for_cwd(path, 20, |v| {
             v.get("event")
                 .or_else(|| v.get("type"))
                 .and_then(|event| event.as_str())
@@ -2695,7 +1948,7 @@ fn extract_cwd_from_transcript(path: &str, tool: &str) -> Option<String> {
                 .and_then(|data| data.get("cwd"))
                 .and_then(|cwd| cwd.as_str())
         }),
-        "omp" => scan_lines_for_cwd(path, 10, |v| {
+        Tool::Pi | Tool::Omp => scan_lines_for_cwd(path, 10, |v| {
             if v.get("type").and_then(|t| t.as_str()) == Some("session") {
                 v.get("cwd")
                     .or_else(|| v.get("session").and_then(|s| s.get("cwd")))
@@ -2704,16 +1957,8 @@ fn extract_cwd_from_transcript(path: &str, tool: &str) -> Option<String> {
                 None
             }
         }),
-        "pi" => scan_lines_for_cwd(path, 10, |v| {
-            if v.get("type").and_then(|t| t.as_str()) == Some("session") {
-                v.get("cwd")
-                    .or_else(|| v.get("session").and_then(|s| s.get("cwd")))
-                    .and_then(|c| c.as_str())
-            } else {
-                None
-            }
-        }),
-        _ => None,
+        // Found through their own session stores, not a transcript path.
+        Tool::OpenCode | Tool::Kilo | Tool::Hermes | Tool::Adhoc => None,
     }
 }
 
@@ -2808,7 +2053,7 @@ fn build_adopt_plan(
         let opencode_db = opencode_data_dir()
             .map(|d| d.join("opencode.db").display().to_string())
             .unwrap_or_else(|| "(no data dir)".to_string());
-        let kilo_db = opencode_family_db_path("kilo")
+        let kilo_db = opencode_family_db_path(Tool::Kilo)
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "(no data dir)".to_string());
         if is_opencode_session_id(session_id) {
@@ -2850,10 +2095,10 @@ fn build_adopt_plan(
     let cwd_hint = if fork {
         None
     } else {
-        let raw = if tool == "opencode" || tool == "kilo" {
-            lookup_opencode_family_session(&tool, session_id)
+        let raw = if matches!(tool, Tool::OpenCode | Tool::Kilo) {
+            lookup_opencode_family_session(tool, session_id)
         } else if let Some(ref path) = transcript_path {
-            extract_cwd_from_transcript(path, &tool)
+            extract_cwd_from_transcript(path, tool)
         } else {
             None
         };
@@ -2887,6 +2132,20 @@ fn build_adopt_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Existing fixtures supply the operation selector and overrides together.
+    fn merge_resume_args(tool: Tool, original: &[String], resume: &[String]) -> Vec<String> {
+        let end = if matches!(
+            resume.get(2).map(String::as_str),
+            Some("--fork-session" | "--fork")
+        ) {
+            3
+        } else {
+            2
+        };
+        compose_resume_args(tool, original, &resume[..end], &resume[end..]).1
+    }
+
     use crate::db::HcomDb;
 
     fn s(items: &[&str]) -> Vec<String> {
@@ -2933,7 +2192,7 @@ mod tests {
                     &db,
                     ResumeSource::Disk {
                         session_id: "untracked-session".into(),
-                        tool: "codex".into(),
+                        tool: Tool::Codex,
                         cwd_hint: Some("/tmp".into()),
                     },
                     fork,
@@ -3076,13 +2335,94 @@ mod tests {
 
     #[test]
     fn test_build_resume_args_claude() {
-        let args = build_resume_args("claude", "sess-123", false);
+        let args = build_resume_args(Tool::Claude, "sess-123", false);
         assert_eq!(args, s(&["--resume", "sess-123"]));
     }
 
     #[test]
+    fn resume_and_fork_reuse_the_resolved_settings_without_growth() {
+        let mut saved = s(&["-m", "old", "-s", "read-only", "--model", "stale"]);
+        for (fork, extra, expected_model) in [
+            (
+                false,
+                s(&["--model", "new", "--sandbox=workspace-write"]),
+                "new",
+            ),
+            (false, s(&["-m", "new", "-s", "workspace-write"]), "new"),
+            (true, vec![], "new"),
+            (false, vec![], "new"),
+        ] {
+            let session = build_resume_args(Tool::Codex, "session-id", fork);
+            let (persisted, command) = compose_resume_args(Tool::Codex, &saved, &session, &extra);
+            let model_at = persisted
+                .iter()
+                .position(|s| s == "-m" || s == "--model")
+                .unwrap();
+            assert_eq!(persisted[model_at + 1], expected_model);
+            assert!(
+                persisted.len() <= 4,
+                "singletons must not accumulate: {persisted:?}"
+            );
+            assert!(
+                !persisted
+                    .iter()
+                    .any(|s| s == "resume" || s == "fork" || s == "session-id")
+            );
+            let mut expected = session;
+            expected.extend(persisted.clone());
+            assert_eq!(
+                command, expected,
+                "execution and persistence must use the same settings"
+            );
+            saved = persisted;
+        }
+    }
+
+    #[test]
+    fn resume_plan_repairs_poisoned_snapshot_and_keeps_explicit_prompt() {
+        let db = test_db();
+        db.log_event(
+            "life",
+            "memo",
+            &json!({
+                "action": "stopped",
+                "snapshot": {
+                    "tool": "codex", "session_id": "old-session",
+                    "launch_args": serde_json::to_string(&s(&[
+                        "-m", "old", "--model", "new", "--", "old prompt"
+                    ])).unwrap(),
+                }
+            }),
+        )
+        .unwrap();
+        let plan = prepare_resume_plan(
+            &db,
+            "memo",
+            false,
+            &s(&["--", "--", "new prompt"]),
+            &GlobalFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.launch.persisted_args.unwrap(),
+            s(&["--model", "new", "--", "new prompt"])
+        );
+        assert_eq!(
+            plan.launch.args,
+            s(&[
+                "resume",
+                "old-session",
+                "--model",
+                "new",
+                "--",
+                "new prompt"
+            ])
+        );
+    }
+
+    #[test]
     fn test_build_resume_args_claude_fork() {
-        let args = build_resume_args("claude", "sess-123", true);
+        let args = build_resume_args(Tool::Claude, "sess-123", true);
         assert_eq!(args, s(&["--resume", "sess-123", "--fork-session"]));
     }
 
@@ -3112,13 +2452,13 @@ mod tests {
 
     #[test]
     fn test_build_resume_args_codex_resume() {
-        let args = build_resume_args("codex", "sess-456", false);
+        let args = build_resume_args(Tool::Codex, "sess-456", false);
         assert_eq!(args, s(&["resume", "sess-456"]));
     }
 
     #[test]
     fn test_build_resume_args_codex_fork() {
-        let args = build_resume_args("codex", "sess-456", true);
+        let args = build_resume_args(Tool::Codex, "sess-456", true);
         assert_eq!(args, s(&["fork", "sess-456"]));
     }
 
@@ -3135,24 +2475,22 @@ mod tests {
             "-cfeatures.bar=false",
         ]);
         for fork in [false, true] {
-            let mut resume = build_resume_args("codex", "session-id", fork);
+            let mut resume = build_resume_args(Tool::Codex, "session-id", fork);
             resume.extend(s(&[
                 "--model",
                 "gpt-6-astra",
                 "--config",
                 "model_reasoning_effort=\"high\"",
             ]));
-            let merged = merge_resume_args("codex", &original, &resume);
+            let merged = merge_resume_args(Tool::Codex, &original, &resume);
             assert_eq!(
                 merged,
                 s(&[
-                    "--model",
-                    "gpt-6-luna",
-                    "--yolo",
                     if fork { "fork" } else { "resume" },
                     "session-id",
                     "-c",
                     "model_reasoning_effort=\"low\"",
+                    "--yolo",
                     "--config=service_tier=\"fast\"",
                     "-c=features.foo=true",
                     "-cfeatures.bar=false",
@@ -3167,13 +2505,13 @@ mod tests {
 
     #[test]
     fn test_build_resume_args_gemini() {
-        let args = build_resume_args("gemini", "sess-789", false);
+        let args = build_resume_args(Tool::Gemini, "sess-789", false);
         assert_eq!(args, s(&["--resume", "sess-789"]));
     }
 
     #[test]
     fn test_build_resume_args_omp_resume() {
-        let args = build_resume_args("omp", "sess-omp", false);
+        let args = build_resume_args(Tool::Omp, "sess-omp", false);
         assert_eq!(args, s(&["--resume", "sess-omp"]));
     }
 
@@ -3184,7 +2522,7 @@ mod tests {
         // SessionManager.forkFrom(...). Same shape as Pi — fork must emit
         // `["--fork", <id>]`, replacing `--resume`, not `["--resume", <id>,
         // "--fork"]`. hcom must not degrade `hcom f` into a plain `--resume`.
-        let args = build_resume_args("omp", "sess-omp", true);
+        let args = build_resume_args(Tool::Omp, "sess-omp", true);
         assert_eq!(args, s(&["--fork", "sess-omp"]));
     }
 
@@ -3195,11 +2533,11 @@ mod tests {
         // config flags.
         let fork = s(&["--fork", "new"]);
         assert_eq!(
-            merge_omp_args(&s(&["--model", "opus", "--fork", "old"]), &fork),
+            merge_resume_args(Tool::Omp, &s(&["--model", "opus", "--fork", "old"]), &fork),
             s(&["--fork", "new", "--model", "opus"])
         );
         assert_eq!(
-            merge_omp_args(&s(&["--fork=old", "-r", "prev"]), &fork),
+            merge_resume_args(Tool::Omp, &s(&["--fork=old", "-r", "prev"]), &fork),
             s(&["--fork", "new"])
         );
     }
@@ -3208,15 +2546,20 @@ mod tests {
     fn test_merge_omp_args_strips_resume_aliases_and_values() {
         let resume = s(&["--resume", "new"]);
         assert_eq!(
-            merge_omp_args(&s(&["--model", "opus", "-r", "old"]), &resume),
+            merge_resume_args(Tool::Omp, &s(&["--model", "opus", "-r", "old"]), &resume),
             s(&["--resume", "new", "--model", "opus"])
         );
         assert_eq!(
-            merge_omp_args(&s(&["--resume=old", "--thinking", "high"]), &resume),
+            merge_resume_args(
+                Tool::Omp,
+                &s(&["--resume=old", "--thinking", "high"]),
+                &resume
+            ),
             s(&["--resume", "new", "--thinking", "high"])
         );
         assert_eq!(
-            merge_omp_args(
+            merge_resume_args(
+                Tool::Omp,
                 &s(&["--continue", "-c", "--session-dir", "/tmp/s"]),
                 &resume
             ),
@@ -3228,7 +2571,11 @@ mod tests {
     fn test_merge_omp_args_does_not_drop_following_flags() {
         let resume = s(&["--resume", "new"]);
         assert_eq!(
-            merge_omp_args(&s(&["--session-dir", "--model", "opus"]), &resume),
+            merge_resume_args(
+                Tool::Omp,
+                &s(&["--session-dir", "--model", "opus"]),
+                &resume
+            ),
             s(&["--resume", "new", "--model", "opus"])
         );
     }
@@ -3287,7 +2634,7 @@ mod tests {
         std::fs::write(root.join("session-omp.jsonl"), "{}").unwrap();
 
         let found = find_session_on_disk("session-omp").unwrap();
-        assert_eq!(found.0, "omp");
+        assert_eq!(found.0, Tool::Omp);
     }
 
     #[test]
@@ -3307,7 +2654,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            lookup_opencode_family_session("opencode", "ses_v2only").as_deref(),
+            lookup_opencode_family_session(Tool::OpenCode, "ses_v2only").as_deref(),
             Some("/work/v2")
         );
         // Migrated DB: the v1 row wins.
@@ -3317,11 +2664,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            lookup_opencode_family_session("opencode", "ses_v2only").as_deref(),
+            lookup_opencode_family_session(Tool::OpenCode, "ses_v2only").as_deref(),
             Some("/work/v1")
         );
         assert_eq!(
-            lookup_opencode_family_session("opencode", "ses_missing"),
+            lookup_opencode_family_session(Tool::OpenCode, "ses_missing"),
             None
         );
     }
@@ -3347,7 +2694,7 @@ mod tests {
         // OMP must not find it at all.
         assert!(derive_omp_transcript_path("session-pi").is_none());
         let found = find_session_on_disk("session-pi").unwrap();
-        assert_eq!(found.0, "pi");
+        assert_eq!(found.0, Tool::Pi);
     }
 
     #[test]
@@ -3373,7 +2720,7 @@ mod tests {
         std::fs::create_dir_all(&pi_root).unwrap();
         std::fs::write(pi_root.join("mgpi.jsonl"), "{}").unwrap();
         unsafe { std::env::set_var("PI_CODING_AGENT_DIR", &pi_dir) }
-        assert_eq!(find_session_on_disk("mgpi").unwrap().0, "pi");
+        assert_eq!(find_session_on_disk("mgpi").unwrap().0, Tool::Pi);
 
         // Managed OMP: PI_CODING_AGENT_DIR=<base>/.omp -> sessions/<file>.
         let omp_dir = base.path().join(".omp");
@@ -3381,7 +2728,7 @@ mod tests {
         std::fs::create_dir_all(&omp_root).unwrap();
         std::fs::write(omp_root.join("mgomp.jsonl"), "{}").unwrap();
         unsafe { std::env::set_var("PI_CODING_AGENT_DIR", &omp_dir) }
-        assert_eq!(find_session_on_disk("mgomp").unwrap().0, "omp");
+        assert_eq!(find_session_on_disk("mgomp").unwrap().0, Tool::Omp);
     }
 
     #[test]
@@ -3471,7 +2818,7 @@ mod tests {
 
     #[test]
     fn test_build_resume_args_antigravity_resume() {
-        let args = build_resume_args("antigravity", "conv-abc", false);
+        let args = build_resume_args(Tool::Antigravity, "conv-abc", false);
         assert_eq!(args, s(&["--conversation", "conv-abc"]));
     }
 
@@ -3509,7 +2856,7 @@ mod tests {
     fn test_merge_resume_args_antigravity_strips_session_and_prompt_flags() {
         // --conversation (value-consuming), --continue/-c (bare), --prompt-interactive (value), -p (bare)
         let merged = merge_resume_args(
-            "antigravity",
+            Tool::Antigravity,
             &s(&[
                 "--conversation",
                 "old-conv",
@@ -3527,7 +2874,7 @@ mod tests {
     #[test]
     fn test_merge_resume_args_antigravity_preserves_sandbox_and_add_dir() {
         let merged = merge_resume_args(
-            "antigravity",
+            Tool::Antigravity,
             &s(&["--sandbox", "--add-dir", "/some/path"]),
             &s(&["--conversation", "conv-xyz"]),
         );
@@ -3548,7 +2895,7 @@ mod tests {
     #[test]
     fn test_merge_resume_args_antigravity_strips_equals_form() {
         let merged = merge_resume_args(
-            "antigravity",
+            Tool::Antigravity,
             &s(&[
                 "--conversation=old-id",
                 "--sandbox",
@@ -3564,7 +2911,7 @@ mod tests {
     #[test]
     fn test_merge_resume_args_antigravity_strips_single_dash_long_form() {
         let merged = merge_resume_args(
-            "antigravity",
+            Tool::Antigravity,
             &s(&[
                 "-conversation",
                 "old-id",
@@ -3583,7 +2930,7 @@ mod tests {
     #[test]
     fn test_merge_resume_args_cursor_preserves_config_drops_prompt_and_session() {
         let merged = merge_resume_args(
-            "cursor",
+            Tool::Cursor,
             &s(&[
                 "--model",
                 "composer-2.5",
@@ -3612,7 +2959,7 @@ mod tests {
     #[test]
     fn test_merge_resume_args_cursor_strips_workspace_worktree_continue() {
         let merged = merge_resume_args(
-            "cursor",
+            Tool::Cursor,
             &s(&[
                 "--workspace",
                 "/old/path",
@@ -3633,7 +2980,7 @@ mod tests {
     #[test]
     fn test_merge_resume_args_cursor_equals_form_and_header() {
         let merged = merge_resume_args(
-            "cursor",
+            Tool::Cursor,
             &s(&[
                 "--model=sonnet-4",
                 "--resume=old",
@@ -3655,7 +3002,7 @@ mod tests {
     #[test]
     fn test_merge_resume_args_cursor_resume_value_beats_baked() {
         let merged = merge_resume_args(
-            "cursor",
+            Tool::Cursor,
             &s(&["--model", "y", "-H", "X-Baked: 1", "--force", "stale task"]),
             &s(&["--resume", "sid", "--model", "x", "-H", "X-Resume: 1"]),
         );
@@ -3664,15 +3011,14 @@ mod tests {
             s(&[
                 "--resume",
                 "sid",
+                // Saved repeatables precede explicit repeatables.
+                "-H",
+                "X-Baked: 1",
+                "--force",
                 "--model",
                 "x",
                 "-H",
                 "X-Resume: 1",
-                // baked --model y dropped (resume wins); -H kept (repeatable);
-                // --force preserved.
-                "-H",
-                "X-Baked: 1",
-                "--force",
             ])
         );
     }
@@ -3682,7 +3028,7 @@ mod tests {
     #[test]
     fn test_merge_resume_args_cursor_preserves_print_flags_for_validation() {
         let merged = merge_resume_args(
-            "cursor",
+            Tool::Cursor,
             &s(&[
                 "-p",
                 "--print",
@@ -3697,7 +3043,6 @@ mod tests {
             s(&[
                 "--resume",
                 "sid",
-                "-p",
                 "--print",
                 "--stream-partial-output",
                 "--model",
@@ -3883,7 +3228,7 @@ mod tests {
     #[test]
     fn test_merge_resume_args_opencode_preserves_non_session_flags() {
         let merged = merge_resume_args(
-            "opencode",
+            Tool::OpenCode,
             &s(&[
                 "--model",
                 "openai/gpt-5.4",
@@ -3913,7 +3258,7 @@ mod tests {
     #[test]
     fn test_merge_resume_args_opencode_strips_equals_form_session_and_prompt() {
         let merged = merge_resume_args(
-            "opencode",
+            Tool::OpenCode,
             &s(&[
                 "--session=old-sess",
                 "--prompt=old prompt",
@@ -3935,13 +3280,13 @@ mod tests {
 
     #[test]
     fn test_build_resume_args_opencode_fork() {
-        let args = build_resume_args("opencode", "sess-000", true);
+        let args = build_resume_args(Tool::OpenCode, "sess-000", true);
         assert_eq!(args, s(&["--session", "sess-000", "--fork"]));
     }
 
     #[test]
     fn test_build_resume_args_kilo_fork() {
-        let args = build_resume_args("kilo", "sess-000", true);
+        let args = build_resume_args(Tool::Kilo, "sess-000", true);
         assert_eq!(args, s(&["--session", "sess-000", "--fork"]));
     }
 
@@ -3951,14 +3296,14 @@ mod tests {
         // with `--session` (pi errors "--fork cannot be combined with
         // --session"), so fork must emit `["--fork", <id>]`, not
         // `["--session", <id>, "--fork"]`.
-        let args = build_resume_args("pi", "sess-000", true);
+        let args = build_resume_args(Tool::Pi, "sess-000", true);
         assert_eq!(args, s(&["--fork", "sess-000"]));
     }
 
     #[test]
     fn test_merge_resume_args_pi_strips_session_controls_and_positional_prompt() {
         let merged = merge_resume_args(
-            "pi",
+            Tool::Pi,
             &s(&[
                 "--model",
                 "claude-3-5-sonnet",
@@ -3978,9 +3323,130 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_resume_args_pi_boolean_flag_does_not_replay_prompt() {
+        let merged = merge_resume_args(
+            Tool::Pi,
+            &s(&["--verbose", "fix x", "-t", "read,bash"]),
+            &s(&["--session", "new-sess"]),
+        );
+        assert_eq!(
+            merged,
+            s(&["--session", "new-sess", "--verbose", "-t", "read,bash"])
+        );
+    }
+
+    #[test]
+    fn test_merge_resume_args_resume_flag_replaces_saved_across_spellings() {
+        // OpenCode keeps its positional project dir; `-m` and `--model` are one flag.
+        let merged = merge_resume_args(
+            Tool::OpenCode,
+            &s(&["-m", "old/model", "--prompt", "task", "proj"]),
+            &s(&["--session", "ses_1", "--model", "new/model"]),
+        );
+        assert_eq!(
+            merged,
+            s(&["--session", "ses_1", "proj", "--model", "new/model"])
+        );
+        let merged = merge_resume_args(
+            Tool::Kimi,
+            &s(&["--model", "k2", "--agent", "coder", "--add-dir", "a"]),
+            &s(&["--session", "sid", "-m", "k3", "--add-dir", "b"]),
+        );
+        assert_eq!(
+            merged,
+            s(&[
+                "--session",
+                "sid",
+                "--add-dir",
+                "a",
+                "-m",
+                "k3",
+                "--add-dir",
+                "b"
+            ])
+        );
+    }
+
+    #[test]
+    fn test_merge_resume_args_value_may_start_with_dash() {
+        let merged = merge_resume_args(
+            Tool::Qoder,
+            &s(&[
+                "--append-system-prompt",
+                "- Always run tests",
+                "--model",
+                "m",
+            ]),
+            &s(&["--resume", "sid", "--append-system-prompt", "New rules"]),
+        );
+        assert_eq!(
+            merged,
+            s(&[
+                "--resume",
+                "sid",
+                "--model",
+                "m",
+                "--append-system-prompt",
+                "New rules"
+            ])
+        );
+    }
+
+    #[test]
+    fn test_merge_resume_args_pi_keeps_extension_flag_values() {
+        let merged = merge_resume_args(
+            Tool::Pi,
+            &s(&["--extension", "preset.ts", "--preset", "review", "task"]),
+            &s(&["--session", "new-sess"]),
+        );
+        assert_eq!(
+            merged,
+            s(&[
+                "--session",
+                "new-sess",
+                "--extension",
+                "preset.ts",
+                "--preset",
+                "review"
+            ])
+        );
+    }
+
+    #[test]
+    fn test_merge_resume_args_antigravity_double_dash_short_aliases() {
+        let merged = merge_resume_args(
+            Tool::Antigravity,
+            &s(&["--i", "old task", "--c", "-sandbox"]),
+            &s(&["--conversation", "c2"]),
+        );
+        assert_eq!(merged, s(&["--conversation", "c2", "-sandbox"]));
+    }
+
+    #[test]
+    fn test_merge_resume_args_antigravity_single_dash_long_flags() {
+        let merged = merge_resume_args(
+            Tool::Antigravity,
+            &s(&[
+                "-model",
+                "old",
+                "-conversation",
+                "c1",
+                "-i",
+                "task",
+                "--sandbox",
+            ]),
+            &s(&["--conversation", "c2", "--model", "new"]),
+        );
+        assert_eq!(
+            merged,
+            s(&["--conversation", "c2", "--sandbox", "--model", "new"])
+        );
+    }
+
+    #[test]
     fn test_merge_resume_args_kilo_preserves_non_session_flags() {
         let merged = merge_resume_args(
-            "kilo",
+            Tool::Kilo,
             &s(&["--model", "kilo/kilo-auto/free", "--prompt", "old prompt"]),
             &s(&["--session", "new-sess"]),
         );
@@ -4357,14 +3823,14 @@ mod tests {
 
     #[test]
     fn test_resume_system_prompt_codex_fork_does_not_tell_agent_to_rebind() {
-        let prompt = resume_system_prompt("codex", "luna", true, None);
+        let prompt = resume_system_prompt(Tool::Codex, "luna", true, None);
         assert!(prompt.contains("already-assigned hcom identity"));
         assert!(!prompt.contains("Run hcom start"));
     }
 
     #[test]
     fn test_resume_system_prompt_non_codex_fork_states_new_identity() {
-        let prompt = resume_system_prompt("claude", "luna", true, Some("feri"));
+        let prompt = resume_system_prompt(Tool::Claude, "luna", true, Some("feri"));
         assert!(prompt.contains("feri"), "should name the new identity");
         assert!(
             prompt.contains("--name feri"),
@@ -4380,7 +3846,7 @@ mod tests {
         );
 
         // None path falls back to already-assigned wording (no child name available)
-        let prompt_none = resume_system_prompt("claude", "luna", true, None);
+        let prompt_none = resume_system_prompt(Tool::Claude, "luna", true, None);
         assert!(prompt_none.contains("already-assigned hcom identity"));
         assert!(!prompt_none.contains("Run hcom start"));
     }
@@ -4701,7 +4167,7 @@ mod tests {
 "#,
         )
         .unwrap();
-        let result = extract_cwd_from_transcript(path.to_str().unwrap(), "claude");
+        let result = extract_cwd_from_transcript(path.to_str().unwrap(), Tool::Claude);
         assert_eq!(result, Some("/start/dir".to_string()));
     }
 
@@ -4719,7 +4185,7 @@ mod tests {
 "#,
         )
         .unwrap();
-        let result = extract_cwd_from_transcript(path.to_str().unwrap(), "claude");
+        let result = extract_cwd_from_transcript(path.to_str().unwrap(), Tool::Claude);
         assert_eq!(result, Some("/real/cwd".to_string()));
     }
 
@@ -4737,7 +4203,7 @@ mod tests {
         content.push_str(r#"{"type":"user","cwd":"/late/cwd"}"#);
         content.push('\n');
         std::fs::write(&path, content).unwrap();
-        let result = extract_cwd_from_transcript(path.to_str().unwrap(), "claude");
+        let result = extract_cwd_from_transcript(path.to_str().unwrap(), Tool::Claude);
         assert_eq!(result, None);
     }
 
@@ -4753,7 +4219,7 @@ mod tests {
 "#,
         )
         .unwrap();
-        let result = extract_cwd_from_transcript(path.to_str().unwrap(), "codex");
+        let result = extract_cwd_from_transcript(path.to_str().unwrap(), Tool::Codex);
         assert_eq!(result, Some("/start/dir".to_string()));
     }
 
@@ -4792,21 +4258,21 @@ mod tests {
 
         // Stub GEMINI_CLI_HOME so recover_gemini_cwd reads from our fake tree.
         let _gemini_home = crate::hooks::test_helpers::EnvVarGuard::set("GEMINI_CLI_HOME", base);
-        let result = extract_cwd_from_transcript(session_path.to_str().unwrap(), "gemini");
+        let result = extract_cwd_from_transcript(session_path.to_str().unwrap(), Tool::Gemini);
 
         assert_eq!(result, Some(fake_cwd.to_string()));
     }
 
     #[test]
     fn test_build_resume_args_copilot() {
-        let args = build_resume_args("copilot", "sess-abc", false);
+        let args = build_resume_args(Tool::Copilot, "sess-abc", false);
         assert_eq!(args, s(&["--resume", "sess-abc"]));
     }
 
     #[test]
     fn test_build_resume_args_copilot_fork_rejected() {
         // copilot has fork: None, so build_resume_args returns resume-only args
-        let args = build_resume_args("copilot", "sess-abc", true);
+        let args = build_resume_args(Tool::Copilot, "sess-abc", true);
         assert_eq!(args, s(&["--resume", "sess-abc"]));
     }
 
@@ -4814,7 +4280,7 @@ mod tests {
     fn test_merge_grok_args_drops_worktree_and_keeps_rules() {
         let original = s(&["--worktree", "feat", "--rules", "BOOT", "--always-approve"]);
         let resume = s(&["--resume", "sess-1"]);
-        let merged = merge_resume_args("grok", &original, &resume);
+        let merged = merge_resume_args(Tool::Grok, &original, &resume);
         assert!(!merged.iter().any(|t| t == "--worktree" || t == "feat"));
         assert!(merged.contains(&"--rules".to_string()));
         assert!(merged.contains(&"BOOT".to_string()));
@@ -4824,7 +4290,7 @@ mod tests {
     #[test]
     fn test_merge_grok_args_drops_cwd() {
         let original = s(&["--cwd", "/old", "--model", "grok-build"]);
-        let merged = merge_resume_args("grok", &original, &s(&["--resume", "sess-1"]));
+        let merged = merge_resume_args(Tool::Grok, &original, &s(&["--resume", "sess-1"]));
         assert!(!merged.iter().any(|arg| arg == "--cwd" || arg == "/old"));
         assert!(merged.contains(&"grok-build".to_string()));
     }
@@ -4833,7 +4299,7 @@ mod tests {
     fn test_merge_grok_args_bare_worktree_does_not_eat_model() {
         let original = s(&["--worktree", "--model", "grok-build"]);
         let resume = s(&["--resume", "sess-1"]);
-        let merged = merge_resume_args("grok", &original, &resume);
+        let merged = merge_resume_args(Tool::Grok, &original, &resume);
         assert!(!merged.contains(&"--worktree".to_string()));
         assert!(merged.contains(&"--model".to_string()));
         assert!(merged.contains(&"grok-build".to_string()));
@@ -4843,7 +4309,7 @@ mod tests {
     fn test_merge_grok_args_short_worktree_drops_name() {
         let original = s(&["-w", "mytree", "--always-approve"]);
         let resume = s(&["--resume", "sess-1"]);
-        let merged = merge_resume_args("grok", &original, &resume);
+        let merged = merge_resume_args(Tool::Grok, &original, &resume);
         assert!(!merged.iter().any(|t| t == "-w" || t == "mytree"));
         assert!(merged.contains(&"--always-approve".to_string()));
     }
@@ -4852,18 +4318,18 @@ mod tests {
     fn test_merge_grok_args_drops_prompt_after_separator() {
         let original = s(&["--model", "grok-4", "--", "-x looks like a flag"]);
         let resume = s(&["--resume", "sess-1"]);
-        let merged = merge_resume_args("grok", &original, &resume);
+        let merged = merge_resume_args(Tool::Grok, &original, &resume);
         assert_eq!(merged, s(&["--resume", "sess-1", "--model", "grok-4"]));
     }
 
     #[test]
     fn test_build_resume_args_qoder_resume_and_fork() {
         assert_eq!(
-            build_resume_args("qoder", "sess-abc", false),
+            build_resume_args(Tool::Qoder, "sess-abc", false),
             s(&["--resume", "sess-abc"])
         );
         assert_eq!(
-            build_resume_args("qoder", "sess-abc", true),
+            build_resume_args(Tool::Qoder, "sess-abc", true),
             s(&["--resume", "sess-abc", "--fork-session"])
         );
     }
@@ -4883,7 +4349,7 @@ mod tests {
             "-x looks like a flag",
         ]);
         let resume = s(&["--resume", "sess-abc", "--fork-session"]);
-        let merged = merge_resume_args("qoder", &original, &resume);
+        let merged = merge_resume_args(Tool::Qoder, &original, &resume);
         assert_eq!(
             merged,
             s(&[
@@ -4908,7 +4374,7 @@ mod tests {
             "n1",
         ]);
         let resume = s(&["--resume", "sess-abc", "-m", "other", "--name", "n2"]);
-        let merged = merge_resume_args("qoder", &original, &resume);
+        let merged = merge_resume_args(Tool::Qoder, &original, &resume);
         // The resume `-m` replaces the original `--model`; the shared `--name`
         // keeps only the resume value and nothing is left orphaned.
         assert!(!merged.contains(&"--model".to_string()));
@@ -4924,7 +4390,7 @@ mod tests {
     fn qoder_resume_identity_does_not_replace_saved_system_prompt() {
         for fork in [false, true] {
             let (system, initial, _) = build_resume_prompts(ResumePromptInput {
-                tool: "qoder",
+                tool: Tool::Qoder,
                 display_name: "memo",
                 fork,
                 is_adoption: false,
@@ -4956,18 +4422,18 @@ mod tests {
                 "prompt",
             ]),
         ] {
-            let merged = merge_qoder_args(&original, &s(&["--resume", "sid"]));
+            let merged = merge_resume_args(Tool::Qoder, &original, &s(&["--resume", "sid"]));
             assert_eq!(&merged[2..], &original[..original.len() - 2]);
             let resume = s(&["--resume", "sid", "--tools", "Bash", "Write"]);
             assert_eq!(
-                merge_qoder_args(&original, &resume),
+                merge_resume_args(Tool::Qoder, &original, &resume),
                 s(&[
-                    "--resume", "sid", "--tools", "Bash", "Write", "--model", "m"
+                    "--resume", "sid", "--model", "m", "--tools", "Bash", "Write"
                 ])
             );
         }
         assert_eq!(
-            merge_qoder_args(&s(&["--tools", ""]), &s(&["--resume", "sid"])),
+            merge_resume_args(Tool::Qoder, &s(&["--tools", ""]), &s(&["--resume", "sid"])),
             s(&["--resume", "sid", "--tools", ""])
         );
     }
@@ -4986,20 +4452,20 @@ mod tests {
         ]);
         let resume = s(&["--resume", "sess-abc"]);
         assert_eq!(
-            merge_resume_args("qoder", &original, &resume),
+            merge_resume_args(Tool::Qoder, &original, &resume),
             s(&["--resume", "sess-abc", "--model", "Qwen3.8-Flash"])
         );
         // A directory chosen at resume time is the caller's and is kept.
         let resume = s(&["--resume", "sess-abc", "--cwd", "elsewhere"]);
         assert_eq!(
-            merge_resume_args("qoder", &original, &resume),
+            merge_resume_args(Tool::Qoder, &original, &resume),
             s(&[
                 "--resume",
                 "sess-abc",
-                "--cwd",
-                "elsewhere",
                 "--model",
-                "Qwen3.8-Flash"
+                "Qwen3.8-Flash",
+                "--cwd",
+                "elsewhere"
             ])
         );
     }
@@ -5019,7 +4485,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let cwd = extract_cwd_from_transcript(file.path().to_str().unwrap(), "qoder");
+        let cwd = extract_cwd_from_transcript(file.path().to_str().unwrap(), Tool::Qoder);
         assert_eq!(cwd, Some("/home/user/proj".to_string()));
     }
 
@@ -5027,7 +4493,7 @@ mod tests {
     fn test_merge_copilot_args_preserves_model_drops_prompt() {
         let original = s(&["--model", "claude-haiku-4.5", "-i", "do a task"]);
         let resume = s(&["--resume", "sess-abc"]);
-        let merged = merge_resume_args("copilot", &original, &resume);
+        let merged = merge_resume_args(Tool::Copilot, &original, &resume);
         assert!(merged.contains(&"--resume".to_string()));
         assert!(merged.contains(&"sess-abc".to_string()));
         assert!(merged.contains(&"--model".to_string()));
@@ -5041,7 +4507,7 @@ mod tests {
     fn test_merge_copilot_args_resume_model_wins() {
         let original = s(&["--model", "claude-haiku-4.5", "-i", "task"]);
         let resume = s(&["--resume", "sess-abc", "--model", "claude-sonnet-4-5"]);
-        let merged = merge_resume_args("copilot", &original, &resume);
+        let merged = merge_resume_args(Tool::Copilot, &original, &resume);
         // Only one --model entry
         assert_eq!(merged.iter().filter(|t| t.as_str() == "--model").count(), 1);
         assert!(merged.contains(&"claude-sonnet-4-5".to_string()));
@@ -5061,7 +4527,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let cwd = extract_cwd_from_transcript(file.path().to_str().unwrap(), "copilot");
+        let cwd = extract_cwd_from_transcript(file.path().to_str().unwrap(), Tool::Copilot);
         assert_eq!(cwd, Some("/home/user/myproject".to_string()));
     }
 
@@ -5076,7 +4542,7 @@ mod tests {
         let path = gemini.join("test.json");
         std::fs::write(&path, r#"{"projectHash":"deadbeef"}"#).unwrap();
         let _gemini_home = crate::hooks::test_helpers::EnvVarGuard::set("GEMINI_CLI_HOME", base);
-        let result = extract_cwd_from_transcript(path.to_str().unwrap(), "gemini");
+        let result = extract_cwd_from_transcript(path.to_str().unwrap(), Tool::Gemini);
         assert_eq!(result, None);
     }
 }

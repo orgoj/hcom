@@ -723,19 +723,30 @@ fn config_bootstrap(db: &HcomDb, args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("show") => {
             if args.len() > 2 {
-                eprintln!("Usage: hcom config bootstrap show [part]");
-                return 1;
+                return crate::commands::help::usage_error(
+                    "config bootstrap",
+                    &format!(
+                        "Unexpected argument for hcom config bootstrap show: '{}'",
+                        args[2]
+                    ),
+                );
             }
             note_bootstrap_exclusion_source();
             if let Some(part) = args.get(1) {
                 match crate::bootstrap::part_source(part) {
                     Some(source) => println!("{source}"),
                     None => {
-                        eprintln!(
-                            "Unknown bootstrap part '{part}'. Valid parts: {}",
-                            crate::bootstrap::EXCLUDE_PARTS.join(", ")
+                        let hint = crate::shared::suggest::did_you_mean(
+                            part,
+                            crate::bootstrap::EXCLUDE_PARTS.iter().copied(),
                         );
-                        return 1;
+                        return crate::commands::help::usage_error(
+                            "config bootstrap",
+                            &format!(
+                                "Unknown bootstrap part '{part}'{hint}\nParts: {}",
+                                crate::bootstrap::EXCLUDE_PARTS.join(", ")
+                            ),
+                        );
                     }
                 }
             } else {
@@ -758,12 +769,16 @@ fn config_bootstrap(db: &HcomDb, args: &[String]) -> i32 {
         }
         Some("render") => {
             if !(3..=4).contains(&args.len()) || (args.len() == 4 && args[3] != "launched") {
-                eprintln!("Usage: hcom config bootstrap render <name> <tool> [launched]");
-                return 1;
+                return crate::commands::help::usage_error(
+                    "config bootstrap",
+                    "hcom config bootstrap render needs <name> <tool> [launched]",
+                );
             }
             if args[2].parse::<crate::tool::Tool>().is_err() {
-                eprintln!("Unknown tool '{}'", args[2]);
-                return 1;
+                return crate::commands::help::usage_error(
+                    "config bootstrap",
+                    &format!("Unknown tool '{}'", args[2]),
+                );
             }
             note_bootstrap_exclusion_source();
             let mut hcom_ctx = crate::shared::HcomContext::from_os();
@@ -774,12 +789,15 @@ fn config_bootstrap(db: &HcomDb, args: &[String]) -> i32 {
             );
             0
         }
-        _ => {
-            eprintln!(
-                "Usage: hcom config bootstrap show [part]\n       hcom config bootstrap render <name> <tool> [launched]"
-            );
-            1
-        }
+        None => crate::commands::help::usage_error(
+            "config bootstrap",
+            "hcom config bootstrap needs show or render",
+        ),
+        Some(other) => crate::commands::help::unknown_subcommand(
+            "config bootstrap",
+            other,
+            &["show", "render"],
+        ),
     }
 }
 
@@ -1221,7 +1239,16 @@ fn show_all_config(db: &HcomDb, ctx: Option<&CommandContext>, json_mode: bool) -
 
 /// Show detailed info for a config key.
 /// Rich per-key help text.
-pub fn config_help(key: &str) -> Option<&'static str> {
+pub fn config_help(key: &str) -> Option<String> {
+    if let Some(spec) = crate::integration_spec::ALL
+        .iter()
+        .find(|s| s.launch.args_env == Some(key))
+    {
+        return Some(format!(
+            "{key} - Default args passed to {} on launch\n\nSet:   hcom config {}_args \"<args>\"\nClear: hcom config {}_args \"\"\n\nExplicit CLI arguments replace known singleton defaults (including aliases). Other arguments pass through in order.",
+            spec.cli_binary, spec.name, spec.name
+        ));
+    }
     match key {
         "HCOM_TAG" => Some(
             "\
@@ -1385,35 +1412,8 @@ Applies to new launches; kill and resume to change an agent.
 Print (-p) sessions use hook delivery either way.",
         ),
 
-        "HCOM_CLAUDE_ARGS" => Some(
-            "\
-HCOM_CLAUDE_ARGS - Default args passed to claude on launch
 
-Example: hcom config claude_args \"--model opus\"
-Clear:   hcom config claude_args \"\"
 
-Merged with launch-time cli args (launch args win on conflict).",
-        ),
-
-        "HCOM_GEMINI_ARGS" => Some(
-            "\
-HCOM_GEMINI_ARGS - Default args passed to gemini on launch
-
-Example: hcom config gemini_args \"--model flash\"
-Clear:   hcom config gemini_args \"\"
-
-Merged with launch-time cli args (launch args win on conflict).",
-        ),
-
-        "HCOM_CODEX_ARGS" => Some(
-            "\
-HCOM_CODEX_ARGS - Default args passed to codex on launch
-
-Example: hcom config codex_args \"--search\"
-Clear:   hcom config codex_args \"\"
-
-Merged with launch-time cli args (launch args win on conflict).",
-        ),
 
         "HCOM_RELAY" => Some(
             "\
@@ -1449,8 +1449,8 @@ Only needed if your broker requires authentication.",
 HCOM_AUTO_APPROVE - Auto-approve safe hcom commands
 
 Purpose:
-  When enabled, Claude/Gemini/Codex/OpenCode/Kilo/Pi/OMP/Antigravity/Cursor/Kimi/Copilot/Qoder/Grok auto-approve \"safe\" hcom commands
-  without requiring user confirmation.
+  When enabled, hcom agents auto-approve \"safe\" hcom commands without
+  requiring user confirmation.
 
 Usage:
   hcom config auto_approve 1    # Enable auto-approve
@@ -1633,25 +1633,7 @@ Notes:
   - Works alongside HCOM_PROCESS_ID (always set) for identity",
         ),
 
-        "HCOM_OPENCODE_ARGS" => Some(
-            "\
-HCOM_OPENCODE_ARGS - Default args passed to opencode on launch
 
-Example: hcom config opencode_args \"--agent plan\"
-Clear:   hcom config opencode_args \"\"
-
-Merged with launch-time cli args (launch args win on conflict).",
-        ),
-
-        "HCOM_KILO_ARGS" => Some(
-            "\
-HCOM_KILO_ARGS - Default args passed to kilo on launch
-
-Example: hcom config kilo_args \"--model kilo/kilo-auto/free\"
-Clear:   hcom config kilo_args \"\"
-
-Prepended to launch-time cli args.",
-        ),
 
         "HCOM_COPILOT_DELIVERY" => Some(
             "\
@@ -1675,65 +1657,11 @@ hcom.log has plugin.copilot_* (extension), copilot.ext_* (hcom side) and
 delivery.copilot_extension_stalled when idle messages are not delivered.",
         ),
 
-        "HCOM_COPILOT_ARGS" => Some(
-            "\
-HCOM_COPILOT_ARGS - Default args passed to copilot on launch
 
-Example: hcom config copilot_args \"--model auto\"
-Clear:   hcom config copilot_args \"\"
 
-Prepended to launch-time cli args.",
-        ),
 
-        "HCOM_QODER_ARGS" => Some(
-            "\
-HCOM_QODER_ARGS - Default args passed to qodercli on launch
 
-Example: hcom config qoder_args \"--model Qwen3.8-Flash\"
-Clear:   hcom config qoder_args \"\"
 
-Prepended to launch-time cli args.",
-        ),
-
-        "HCOM_CURSOR_ARGS" => Some(
-            "\
-HCOM_CURSOR_ARGS - Default args passed to cursor-agent on launch
-
-Example: hcom config cursor_args \"--model auto\"
-Clear:   hcom config cursor_args \"\"
-
-Prepended to launch-time cli args.",
-        ),
-
-        "HCOM_GROK_ARGS" => Some(
-            "\
-HCOM_GROK_ARGS - Default args passed to grok on launch
-
-Example: hcom config grok_args \"--always-approve\"
-Clear:   hcom config grok_args \"\"
-
-Prepended to launch-time cli args.",
-        ),
-
-        "HCOM_HERMES_ARGS" => Some(
-            "\
-HCOM_HERMES_ARGS - Default args passed to hermes chat on launch
-
-Example: hcom config hermes_args \"-p work\"
-Clear:   hcom config hermes_args \"\"
-
-Prepended to launch-time cli args.",
-        ),
-
-        "HCOM_KIMI_ARGS" => Some(
-            "\
-HCOM_KIMI_ARGS - Default args passed to kimi on launch
-
-Example: hcom config kimi_args \"--yolo\"
-Clear:   hcom config kimi_args \"\"
-
-Prepended to launch-time cli args.",
-        ),
 
         "HCOM_RELAY_ENABLED" => Some(
             "\
@@ -1748,7 +1676,7 @@ Usage:
         ),
 
         _ => None,
-    }
+    } .map(str::to_string)
 }
 
 /// Build terminal help text (shared between config --info and run docs --config).
@@ -2325,9 +2253,7 @@ fn update_auto_approve_permissions() -> bool {
     let failures = super::hooks::refresh_installed_hook_permissions(enabled);
 
     if enabled {
-        println!(
-            "Auto-approve enabled for safe hcom commands in Claude/Gemini/Codex/OpenCode/Kilo/Pi/OMP/Antigravity/Cursor/Kimi/Copilot/Qoder/Grok"
-        );
+        println!("Auto-approve enabled for safe hcom commands");
     } else {
         println!("Auto-approve disabled - safe hcom commands will require approval");
     }

@@ -12,16 +12,33 @@
 //! Not included on purpose:
 //! - `HOOK_REGISTRY` (Claude-only; lives in `hooks/utils.rs` as its own
 //!   registry — already a single source of truth, no drift across tools).
-//! - Tool environment detection (owned by `shared::tool_detection`, including
-//!   precedence and child-env clearing).
 //! - Transcript parser implementations (owned by `transcript::TranscriptBackend`; canonical identity stays `Tool`).
 //! - System-prompt env var keys (typed fields on `HcomConfig`; lookup goes
 //!   through `config.rs::FIELD_TO_ENV`).
 
+use crate::shared::tool_detection::EnvPredicate;
 use crate::tool::Tool;
 
 /// Help entry: `(usage, description)`. Mirrors `commands/help.rs::HelpEntry`.
 pub type HelpEntry = (&'static str, &'static str);
+
+/// How hcom recognises the tool from inside its processes. Precedence between
+/// tools lives in [`NATIVE_PRECEDENCE`](crate::shared::tool_detection::NATIVE_PRECEDENCE); every tool also
+/// matches `HCOM_TOOL=<name>` as a fallback.
+#[derive(Debug, Clone, Copy)]
+pub struct DetectionSpec {
+    /// Env set by the tool itself; any one identifies it.
+    pub markers: &'static [EnvPredicate],
+    /// Further tool env cleared for hcom-launched children (markers always are).
+    pub clear_for_child: &'static [&'static str],
+}
+
+impl DetectionSpec {
+    pub const NONE: Self = Self {
+        markers: &[],
+        clear_for_child: &[],
+    };
+}
 
 /// How the external tool invokes hcom hook commands.
 ///
@@ -116,6 +133,9 @@ pub struct PtySpec {
     /// How the tool reads its console on Windows; the PTY relay reads the
     /// real console the same way, so keys reach it as they would directly.
     pub console_input: ConsoleInput,
+    /// Pause between typing a message and pressing Enter, for TUIs that drop
+    /// an Enter arriving while they still process the paste. 0 for none.
+    pub pre_enter_settle_ms: u64,
 }
 
 /// How a Windows TUI reads keyboard input.
@@ -179,6 +199,63 @@ pub enum ForkArgs {
 pub struct ResumeSpec {
     pub resume: ResumeArgs,
     pub fork: Option<ForkArgs>,
+    /// Where the resolved settings and session selector belong in the command.
+    pub merge: ResumeMerge,
+}
+
+/// Render the session selector and already-resolved arguments for `hcom r`/`hcom f`.
+#[derive(Debug, Clone, Copy)]
+pub enum ResumeMerge {
+    /// Resolved settings, then the session selector (before any `--` tail).
+    Append,
+    /// Session selector, then resolved settings.
+    Prepend,
+}
+
+/// Known option shapes for argument composition and saved-argument replay.
+///
+/// Known non-repeatable options use the last occurrence across configured,
+/// saved, and explicit arguments. Unknown options and repeatable options stay
+/// in order for the tool to interpret. `drop` and `positional_prompt` apply only
+/// when inheriting an earlier launch, before explicit overrides are composed.
+#[derive(Debug)]
+pub struct ArgFlags {
+    /// Flags that take one value: the next token, unless it is `--` or a flag
+    /// in these tables (so `"- be terse"` is still a value).
+    pub value: &'static [&'static str],
+    /// Flags with an optional value or several values: they take the following
+    /// tokens up to the next flag, even after `--flag=value`.
+    pub multi_value: &'static [&'static str],
+    /// Root subcommands that terminate optional or variadic option values.
+    /// Required single values can still equal a subcommand name.
+    pub subcommands: &'static [&'static str],
+    /// Flags that take no value.
+    pub boolean: &'static [&'static str],
+    /// Saved flags dropped with their values: session selectors, prompts, and
+    /// cwd/worktree flags (hcom relaunches in the session's directory).
+    pub drop: &'static [&'static str],
+    /// Flags that accumulate, so a resume copy adds to the saved ones.
+    pub repeatable: &'static [&'static str],
+    /// `(short, long)` spellings of one flag. Tables above use the long form.
+    pub aliases: &'static [(&'static str, &'static str)],
+    /// Bare positionals, and everything after `--`, are the launch prompt.
+    pub positional_prompt: bool,
+    /// Go `flag` parsing: `-name` and `--name` are the same flag.
+    pub single_dash_long: bool,
+}
+
+impl ArgFlags {
+    const EMPTY: Self = Self {
+        value: &[],
+        multi_value: &[],
+        subcommands: &[],
+        boolean: &[],
+        drop: &[],
+        repeatable: &[],
+        aliases: &[],
+        positional_prompt: false,
+        single_dash_long: false,
+    };
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -238,9 +315,12 @@ pub struct IntegrationSpec {
     /// today). Recoverable by adding the var when discovered.
     pub instance_state_env: &'static [&'static str],
 
+    pub detection: DetectionSpec,
     pub hooks: HooksSpec,
     pub gates: GatesSpec,
     pub launch: LaunchSpec,
+    /// Known argument shapes shared by launch composition and saved-argument replay.
+    pub args: &'static ArgFlags,
     pub resume: Option<ResumeSpec>,
     pub help: HelpSpec,
     pub status_detail: StatusDetailSpec,
@@ -491,6 +571,759 @@ const QODER_HELP_EXAMPLES: &[HelpEntry] = &[
     ),
 ];
 
+// ── Resume flag tables ──────────────────────────────────────────────────
+//
+// Taken from each CLI's own option parser or `--help`. A value flag missing
+// here loses its value on resume, so keep `value` complete.
+
+/// These are composition hints, not validators: upstream flags not listed here
+/// still pass through. Config overrides remain ordered/repeatable.
+static CODEX_ARG_FLAGS: ArgFlags = ArgFlags {
+    value: &[
+        "--model",
+        "--sandbox",
+        "--profile",
+        "--ask-for-approval",
+        "--cd",
+        "--config",
+        "--image",
+        "--add-dir",
+        "--enable",
+        "--disable",
+        "--local-provider",
+        "--remote",
+        "--remote-auth-token-env",
+    ],
+    boolean: &[
+        "--oss",
+        "--search",
+        "--no-alt-screen",
+        "--no-daemon",
+        "--strict-config",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-bypass-hook-trust",
+        "--approve-for-me",
+        "--worktree",
+        "--help",
+        "--version",
+        "--last",
+        "--all",
+        "--include-non-interactive",
+    ],
+    repeatable: &["--config", "--image", "--add-dir", "--enable", "--disable"],
+    aliases: &[
+        ("-m", "--model"),
+        ("-s", "--sandbox"),
+        ("-p", "--profile"),
+        ("-a", "--ask-for-approval"),
+        ("-C", "--cd"),
+        ("-c", "--config"),
+        ("-i", "--image"),
+        ("-h", "--help"),
+        ("-V", "--version"),
+        ("--yolo", "--dangerously-bypass-approvals-and-sandbox"),
+        ("--not-so-yolo", "--approve-for-me"),
+    ],
+    drop: &[
+        "--cd",
+        "--image",
+        "--worktree",
+        "--last",
+        "--all",
+        "--include-non-interactive",
+    ],
+    positional_prompt: true,
+    ..ArgFlags::EMPTY
+};
+
+static CLAUDE_ARG_FLAGS: ArgFlags = ArgFlags {
+    value: &[
+        "--model",
+        "--fallback-model",
+        "--effort",
+        "--permission-mode",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--system-prompt-file",
+        "--append-system-prompt-file",
+        "--settings",
+        "--setting-sources",
+        "--agent",
+        "--agents",
+        "--output-format",
+        "--input-format",
+        "--json-schema",
+        "--name",
+        "--session-id",
+        "--max-budget-usd",
+        "--plugin-dir",
+    ],
+    multi_value: &[
+        "--resume",
+        "--worktree",
+        "--debug",
+        "--add-dir",
+        "--allowed-tools",
+        "--disallowed-tools",
+        "--tools",
+        "--mcp-config",
+        "--betas",
+    ],
+    boolean: &[
+        "--continue",
+        "--fork-session",
+        "--print",
+        "--verbose",
+        "--dangerously-skip-permissions",
+        "--allow-dangerously-skip-permissions",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+        "--help",
+        "--version",
+    ],
+    repeatable: &["--add-dir", "--mcp-config", "--plugin-dir", "--betas"],
+    aliases: &[
+        ("-r", "--resume"),
+        ("-c", "--continue"),
+        ("-p", "--print"),
+        ("-n", "--name"),
+        ("-w", "--worktree"),
+        ("-d", "--debug"),
+        ("-h", "--help"),
+        ("-v", "--version"),
+        ("--allowedTools", "--allowed-tools"),
+        ("--disallowedTools", "--disallowed-tools"),
+    ],
+    drop: &[
+        "--resume",
+        "--continue",
+        "--fork-session",
+        "--session-id",
+        "--worktree",
+    ],
+    positional_prompt: true,
+    ..ArgFlags::EMPTY
+};
+
+static GEMINI_ARG_FLAGS: ArgFlags = ArgFlags {
+    value: &[
+        "--model",
+        "--prompt",
+        "--prompt-interactive",
+        "--approval-mode",
+        "--output-format",
+        "--resume",
+        "--session-id",
+        "--session-file",
+    ],
+    multi_value: &[
+        "--worktree",
+        "--include-directories",
+        "--extensions",
+        "--allowed-tools",
+        "--allowed-mcp-server-names",
+        "--policy",
+        "--admin-policy",
+    ],
+    boolean: &["--debug", "--sandbox", "--yolo", "--help", "--version"],
+    repeatable: &[
+        "--include-directories",
+        "--extensions",
+        "--allowed-tools",
+        "--allowed-mcp-server-names",
+        "--policy",
+        "--admin-policy",
+    ],
+    aliases: &[
+        ("-m", "--model"),
+        ("-p", "--prompt"),
+        ("-i", "--prompt-interactive"),
+        ("-r", "--resume"),
+        ("-e", "--extensions"),
+        ("-d", "--debug"),
+        ("-w", "--worktree"),
+        ("-o", "--output-format"),
+        ("-s", "--sandbox"),
+        ("-y", "--yolo"),
+        ("-h", "--help"),
+        ("-v", "--version"),
+    ],
+    drop: &[
+        "--resume",
+        "--prompt",
+        "--prompt-interactive",
+        "--worktree",
+        "--session-id",
+        "--session-file",
+    ],
+    positional_prompt: true,
+    ..ArgFlags::EMPTY
+};
+
+static HERMES_ARG_FLAGS: ArgFlags = ArgFlags {
+    value: &[
+        "--profile",
+        "--model",
+        "--provider",
+        "--toolsets",
+        "--skills",
+        "--resume",
+        "--in",
+        "--reasoning",
+        "--query",
+        "--query-file",
+        "--image",
+        "--format",
+        "--max-turns",
+        "--run-budget",
+        "--source",
+        "--usage-file",
+    ],
+    multi_value: &["--continue"],
+    subcommands: &["chat"],
+    boolean: &["--tui", "--yolo", "--help", "--version"],
+    aliases: &[
+        ("-p", "--profile"),
+        ("-m", "--model"),
+        ("-t", "--toolsets"),
+        ("-s", "--skills"),
+        ("-r", "--resume"),
+        ("-q", "--query"),
+        ("-c", "--continue"),
+    ],
+    drop: &[
+        "--resume",
+        "--continue",
+        "--query",
+        "--query-file",
+        "--image",
+    ],
+    ..ArgFlags::EMPTY
+};
+
+/// OpenCode and Kilo (yargs). The positional is the project dir, not a prompt.
+static OPENCODE_RESUME_FLAGS: ArgFlags = ArgFlags {
+    value: &[
+        "--log-level",
+        "--port",
+        "--hostname",
+        "--mdns-domain",
+        "--model",
+        "--session",
+        "--prompt",
+        "--agent",
+        "--replay-limit",
+        // Kilo only.
+        "--worktree",
+    ],
+    multi_value: &["--cors"],
+    drop: &[
+        "--session",
+        "--continue",
+        "--fork",
+        "--prompt",
+        "--worktree",
+        "--cloud-fork",
+    ],
+    repeatable: &["--cors"],
+    aliases: &[("-m", "--model"), ("-s", "--session"), ("-c", "--continue")],
+    ..ArgFlags::EMPTY
+};
+
+/// Antigravity (Go `flag`).
+static ANTIGRAVITY_RESUME_FLAGS: ArgFlags = ArgFlags {
+    value: &[
+        "--add-dir",
+        "--agent",
+        "--conversation",
+        "--effort",
+        "--input-format",
+        "--json-schema",
+        "--log-file",
+        "--mode",
+        "--model",
+        "--output-format",
+        "--print-timeout",
+        "--project",
+        "--prompt-interactive",
+    ],
+    // `-p "text"`: drop the prompt whichever way agy parses it.
+    multi_value: &["--print", "--prompt"],
+    drop: &[
+        "--conversation",
+        "--continue",
+        "--prompt-interactive",
+        "--print",
+        "--prompt",
+        "--new-project",
+    ],
+    repeatable: &["--add-dir"],
+    aliases: &[
+        ("-c", "--continue"),
+        ("-i", "--prompt-interactive"),
+        ("-p", "--print"),
+    ],
+    single_dash_long: true,
+    ..ArgFlags::EMPTY
+};
+
+/// Cursor (commander). Print flags stay: the launcher rejects them loudly.
+static CURSOR_RESUME_FLAGS: ArgFlags = ArgFlags {
+    value: &[
+        "--api-key",
+        "--header",
+        "--endpoint",
+        "--output-format",
+        "--mode",
+        "--model",
+        "--sandbox",
+        "--workspace",
+        "--add-dir",
+        "--plugin-dir",
+        "--worktree-base",
+    ],
+    multi_value: &["--resume", "--worktree"],
+    drop: &[
+        "--resume",
+        "--continue",
+        "--workspace",
+        "--worktree",
+        "--worktree-base",
+        "--skip-worktree-setup",
+    ],
+    repeatable: &["--header", "--add-dir", "--plugin-dir"],
+    aliases: &[
+        ("-H", "--header"),
+        ("-e", "--endpoint"),
+        ("-p", "--print"),
+        ("-f", "--force"),
+        ("-w", "--worktree"),
+    ],
+    positional_prompt: true,
+    ..ArgFlags::EMPTY
+};
+
+/// Kimi. `--agent`/`--agent-file` cannot be combined with `--session`.
+static KIMI_RESUME_FLAGS: ArgFlags = ArgFlags {
+    value: &[
+        "--model",
+        "--prompt",
+        "--output-format",
+        "--skills-dir",
+        "--agent",
+        "--agent-file",
+        "--add-dir",
+    ],
+    multi_value: &["--session"],
+    drop: &[
+        "--session",
+        "--continue",
+        "--prompt",
+        "--agent",
+        "--agent-file",
+    ],
+    repeatable: &["--skills-dir", "--add-dir"],
+    aliases: &[
+        ("-S", "--session"),
+        ("-c", "--continue"),
+        ("-m", "--model"),
+        ("-p", "--prompt"),
+        ("-y", "--yolo"),
+    ],
+    ..ArgFlags::EMPTY
+};
+
+/// Pi. The initial prompt is positional.
+static PI_RESUME_FLAGS: ArgFlags = ArgFlags {
+    boolean: &[
+        "--print",
+        "--continue",
+        "--resume",
+        "--no-session",
+        "--no-tools",
+        "--no-builtin-tools",
+        "--no-extensions",
+        "--no-mcp",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-context-files",
+        "--verbose",
+        "--approve",
+        "--no-approve",
+        "--offline",
+        "--help",
+        "--version",
+    ],
+    value: &[
+        "--provider",
+        "--model",
+        "--api-key",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--mode",
+        "--session",
+        "--session-id",
+        "--fork",
+        "--session-dir",
+        "--name",
+        "--models",
+        "--tools",
+        "--exclude-tools",
+        "--thinking",
+        "--extension",
+        "--skill",
+        "--prompt-template",
+        "--theme",
+        "--use-theme",
+        "--export",
+        "--tui-mode",
+    ],
+    multi_value: &["--list-models"],
+    drop: &[
+        "--session",
+        "--session-id",
+        "--session-dir",
+        "--fork",
+        "--continue",
+        "--resume",
+        "--no-session",
+        "--print",
+    ],
+    repeatable: &[
+        "--append-system-prompt",
+        "--extension",
+        "--skill",
+        "--prompt-template",
+        "--theme",
+    ],
+    aliases: &[
+        ("-p", "--print"),
+        ("-c", "--continue"),
+        ("-r", "--resume"),
+        ("-n", "--name"),
+        ("-t", "--tools"),
+        ("-xt", "--exclude-tools"),
+        ("-e", "--extension"),
+        ("-nt", "--no-tools"),
+        ("-nbt", "--no-builtin-tools"),
+        ("-ne", "--no-extensions"),
+        ("-ns", "--no-skills"),
+        ("-np", "--no-prompt-templates"),
+        ("-nc", "--no-context-files"),
+        ("-a", "--approve"),
+        ("-na", "--no-approve"),
+    ],
+    positional_prompt: true,
+    ..ArgFlags::EMPTY
+};
+
+/// OMP (`cli/flag-tables.ts`). The initial prompt is positional.
+static OMP_RESUME_FLAGS: ArgFlags = ArgFlags {
+    boolean: &[
+        "--help",
+        "--version",
+        "--allow-home",
+        "--continue",
+        "--no-session",
+        "--no-tools",
+        "--no-lsp",
+        "--no-pty",
+        "--hide-thinking",
+        "--advisor",
+        "--external-thinking",
+        "--prewalk",
+        "--no-prewalk",
+        "--plan-yolo",
+        "--print",
+        "--print-thoughts",
+        "--no-extensions",
+        "--no-skills",
+        "--no-rules",
+        "--no-title",
+        "--no-ui",
+        "--auto-approve",
+        "--yolo",
+    ],
+    value: &[
+        "--cwd",
+        "--config",
+        "--add-dir",
+        "--mode",
+        "--fork",
+        "--provider",
+        "--model",
+        "--smol",
+        "--slow",
+        "--goal",
+        "--plan",
+        "--prewalk-into",
+        "--plan-yolo-into",
+        "--max-time",
+        "--service-tier",
+        "--api-key",
+        "--system-prompt",
+        "--system-prompt-template",
+        "--append-system-prompt",
+        "--provider-session-id",
+        "--prompt-cache-key",
+        "--session-dir",
+        "--session-id",
+        "--models",
+        "--tools",
+        "--thinking",
+        "--export",
+        "--hook",
+        "--extension",
+        "--trusted-extension",
+        "--plugin-dir",
+        "--skills",
+        "--approval-mode",
+        "--profile",
+        "--alias",
+    ],
+    multi_value: &["--resume", "--session", "--from-claude", "--from-codex"],
+    drop: &[
+        "--resume",
+        "--session",
+        "--session-id",
+        "--session-dir",
+        "--fork",
+        "--continue",
+        "--from-claude",
+        "--from-codex",
+        "--goal",
+        "--no-session",
+        "--print",
+        "--cwd",
+    ],
+    repeatable: &[
+        "--config",
+        "--add-dir",
+        "--hook",
+        "--extension",
+        "--trusted-extension",
+        "--plugin-dir",
+    ],
+    aliases: &[
+        ("-r", "--resume"),
+        ("-c", "--continue"),
+        ("-e", "--extension"),
+        ("-p", "--print"),
+    ],
+    positional_prompt: true,
+    ..ArgFlags::EMPTY
+};
+
+/// Copilot (commander). Saved permission flags are dropped.
+static COPILOT_RESUME_FLAGS: ArgFlags = ArgFlags {
+    value: &[
+        "--interactive",
+        "--prompt",
+        "--model",
+        "--reasoning-effort",
+        "--context",
+        "--auto-tier",
+        "--agent",
+        "--name",
+        "--session-id",
+        "-C",
+        "--log-dir",
+        "--extension-sdk-path",
+        "--log-level",
+        "--stream",
+        "--output-format",
+        "--add-dir",
+        "--attachment",
+        "--disable-mcp-server",
+        "--enable-mcp-server",
+        "--add-github-mcp-toolset",
+        "--add-github-mcp-tool",
+        "--plugin-dir",
+        "--additional-mcp-config",
+        "--mcp-github-auth",
+        "--max-autopilot-continues",
+        "--mode",
+        "--environment-host",
+        "--environment-compute-id",
+        "--dynamic-retrieval",
+        "--max-ai-credits",
+        "--usage-output-file",
+    ],
+    multi_value: &[
+        "--resume",
+        "--connect",
+        "--share",
+        "--allow-tool",
+        "--deny-tool",
+        "--available-tools",
+        "--excluded-tools",
+        "--secret-env-vars",
+        "--allow-url",
+        "--deny-url",
+        "--bash-env",
+        "--mouse",
+    ],
+    drop: &[
+        "--resume",
+        "--continue",
+        "--connect",
+        "--session-id",
+        "--interactive",
+        "--prompt",
+        "-C",
+        "--allow-all-tools",
+        "--allow-all",
+        "--yolo",
+    ],
+    repeatable: &[
+        "--add-dir",
+        "--attachment",
+        "--plugin-dir",
+        "--disable-mcp-server",
+        "--enable-mcp-server",
+        "--add-github-mcp-toolset",
+        "--add-github-mcp-tool",
+        "--allow-tool",
+        "--deny-tool",
+        "--allow-url",
+        "--deny-url",
+        "--secret-env-vars",
+    ],
+    aliases: &[
+        ("-i", "--interactive"),
+        ("-p", "--prompt"),
+        ("-r", "--resume"),
+        ("-n", "--name"),
+        ("-s", "--silent"),
+    ],
+    positional_prompt: true,
+    ..ArgFlags::EMPTY
+};
+
+/// Qoder. `--tools` takes every value up to the next flag.
+static QODER_RESUME_FLAGS: ArgFlags = ArgFlags {
+    value: &[
+        "--model",
+        "--reasoning-effort",
+        "--thinking",
+        "--thinking-budget",
+        "--context-window",
+        "--config-dir",
+        "--permission-mode",
+        "--allowed-mcp-server-names",
+        "--allowed-tools",
+        "--disallowed-tools",
+        "--attachment",
+        "--plugin-dir",
+        "--name",
+        "--add-dir",
+        "--agent",
+        "--agents",
+        "--append-system-prompt",
+        "--system-prompt",
+        "--output-style",
+        "--mcp-config",
+        "--settings",
+        "--setting-sources",
+        "--max-model-request-retries",
+        "--max-turns",
+        "--max-output-tokens",
+        "--output-format",
+        "--input-format",
+        "--session-id",
+        "--prompt-interactive",
+        "--cwd",
+        "--remote-session",
+        "--teleport",
+        "--remote-control",
+    ],
+    multi_value: &["--tools", "--resume", "--worktree", "--remote"],
+    drop: &[
+        "--resume",
+        "--session-id",
+        "--continue",
+        "--fork-session",
+        "--prompt-interactive",
+        "--cwd",
+        "--worktree",
+        "--remote",
+        "--remote-session",
+        "--teleport",
+        "--remote-control",
+    ],
+    repeatable: &["--add-dir"],
+    aliases: &[
+        ("-m", "--model"),
+        ("-n", "--name"),
+        ("-o", "--output-format"),
+        ("-r", "--resume"),
+        ("-c", "--continue"),
+        ("-i", "--prompt-interactive"),
+        ("-w", "--cwd"),
+    ],
+    positional_prompt: true,
+    ..ArgFlags::EMPTY
+};
+
+/// Grok (clap, which rejects a repeated singular flag). `--worktree` takes an optional value.
+static GROK_RESUME_FLAGS: ArgFlags = ArgFlags {
+    value: &[
+        "--model",
+        "--rules",
+        "--agent",
+        "--permission-mode",
+        "--reasoning-effort",
+        "--effort",
+        "--max-turns",
+        "--output-format",
+        "--disallowed-tools",
+        "--tools",
+        "--sandbox",
+        "--debug-file",
+        "--system-prompt-override",
+        "--system-prompt",
+        "--agents",
+        "--json-schema",
+        "--cwd",
+        "--session-id",
+        "--single",
+        "--prompt-file",
+        "--prompt-json",
+        "--worktree-ref",
+        "--ref",
+        "--allow",
+        "--deny",
+        "--leader-socket",
+    ],
+    multi_value: &["--resume", "--worktree"],
+    drop: &[
+        "--cwd",
+        "--resume",
+        "--session-id",
+        "--single",
+        "--prompt-file",
+        "--prompt-json",
+        "--worktree",
+        "--worktree-ref",
+        "--ref",
+        "--continue",
+        "--fork-session",
+        "--restore-code",
+    ],
+    repeatable: &["--allow", "--deny"],
+    aliases: &[
+        ("-m", "--model"),
+        ("-r", "--resume"),
+        ("-s", "--session-id"),
+        ("-p", "--single"),
+        ("-w", "--worktree"),
+        ("-c", "--continue"),
+    ],
+    positional_prompt: true,
+    ..ArgFlags::EMPTY
+};
+
 // ── Per-tool integration constants ──────────────────────────────────────
 
 pub static CLAUDE: IntegrationSpec = IntegrationSpec {
@@ -510,6 +1343,7 @@ pub static CLAUDE: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
     },
     // Set in Claude's Bash tool for the parent session. CHILD_SESSION turns
     // off transcript saving, which would break resume, fork and lineage.
@@ -518,6 +1352,13 @@ pub static CLAUDE: IntegrationSpec = IntegrationSpec {
         "CLAUDE_CODE_MESSAGING_SOCKET",
         "CLAUDE_CODE_MESSAGING_TOKEN",
     ],
+    detection: DetectionSpec {
+        markers: &[
+            EnvPredicate::equals("CLAUDECODE", "1"),
+            EnvPredicate::non_empty("CLAUDE_ENV_FILE"),
+        ],
+        ..DetectionSpec::NONE
+    },
     hooks: HooksSpec {
         names: CLAUDE_HOOKS,
         shared_hooks_with: None,
@@ -544,9 +1385,11 @@ pub static CLAUDE: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 90,
         background: BackgroundMode::NativePrint,
     },
+    args: &CLAUDE_ARG_FLAGS,
     resume: Some(ResumeSpec {
         resume: ResumeArgs::Flag("--resume"),
         fork: Some(ForkArgs::AppendFlag("--fork-session")),
+        merge: ResumeMerge::Append,
     }),
     help: HelpSpec {
         unique_examples: CLAUDE_HELP_EXAMPLES,
@@ -573,8 +1416,13 @@ pub static GEMINI: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 60,
         console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
     },
     instance_state_env: &["GEMINI_PTY_INFO"],
+    detection: DetectionSpec {
+        markers: &[EnvPredicate::equals("GEMINI_CLI", "1")],
+        clear_for_child: &["GEMINI_SYSTEM_MD", "GEMINI_CLI_NO_RELAUNCH"],
+    },
     hooks: HooksSpec {
         names: GEMINI_HOOKS,
         shared_hooks_with: None,
@@ -600,9 +1448,11 @@ pub static GEMINI: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 90,
         background: BackgroundMode::HeadlessPty,
     },
+    args: &GEMINI_ARG_FLAGS,
     resume: Some(ResumeSpec {
         resume: ResumeArgs::Flag("--resume"),
         fork: None,
+        merge: ResumeMerge::Append,
     }),
     help: HelpSpec {
         unique_examples: GEMINI_HELP_EXAMPLES,
@@ -630,8 +1480,20 @@ pub static CODEX: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Records,
+        pre_enter_settle_ms: 0,
     },
     instance_state_env: &["CODEX_EXEC_SERVER_URL"],
+    detection: DetectionSpec {
+        markers: &[
+            EnvPredicate::set("CODEX_SANDBOX"),
+            EnvPredicate::set("CODEX_SANDBOX_NETWORK_DISABLED"),
+            EnvPredicate::set("CODEX_MANAGED_BY_NPM"),
+            EnvPredicate::set("CODEX_MANAGED_BY_BUN"),
+            EnvPredicate::set("CODEX_THREAD_ID"),
+            EnvPredicate::set("CODEX_SESSION_ID"),
+        ],
+        ..DetectionSpec::NONE
+    },
     hooks: HooksSpec {
         names: CODEX_HOOKS,
         shared_hooks_with: None,
@@ -658,9 +1520,11 @@ pub static CODEX: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 45,
         background: BackgroundMode::HeadlessPty,
     },
+    args: &CODEX_ARG_FLAGS,
     resume: Some(ResumeSpec {
         resume: ResumeArgs::Subcommand("resume"),
         fork: Some(ForkArgs::Subcommand("fork")),
+        merge: ResumeMerge::Prepend,
     }),
     help: HelpSpec {
         unique_examples: CODEX_HELP_EXAMPLES,
@@ -688,8 +1552,13 @@ pub static OPENCODE: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
     },
     instance_state_env: &["OPENCODE_RUN_ID", "OPENCODE_PROCESS_ROLE"],
+    detection: DetectionSpec {
+        markers: &[EnvPredicate::equals("OPENCODE", "1")],
+        clear_for_child: &["OPENCODE_PID"],
+    },
     hooks: HooksSpec {
         names: OPENCODE_HOOKS,
         shared_hooks_with: None,
@@ -717,9 +1586,11 @@ pub static OPENCODE: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 45,
         background: BackgroundMode::HeadlessPty,
     },
+    args: &OPENCODE_RESUME_FLAGS,
     resume: Some(ResumeSpec {
         resume: ResumeArgs::Flag("--session"),
         fork: Some(ForkArgs::AppendFlag("--fork")),
+        merge: ResumeMerge::Prepend,
     }),
     help: HelpSpec {
         unique_examples: OPENCODE_HELP_EXAMPLES,
@@ -754,8 +1625,13 @@ pub static KILO: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
     },
     instance_state_env: &["KILO_DB", "KILO_RUN_ID", "KILO_PROCESS_ROLE"],
+    detection: DetectionSpec {
+        markers: &[EnvPredicate::equals("KILO", "1")],
+        ..DetectionSpec::NONE
+    },
     hooks: HooksSpec {
         names: OPENCODE_HOOKS,
         shared_hooks_with: Some(Tool::OpenCode),
@@ -781,9 +1657,11 @@ pub static KILO: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 45,
         background: BackgroundMode::HeadlessPty,
     },
+    args: &OPENCODE_RESUME_FLAGS,
     resume: Some(ResumeSpec {
         resume: ResumeArgs::Flag("--session"),
         fork: Some(ForkArgs::AppendFlag("--fork")),
+        merge: ResumeMerge::Prepend,
     }),
     help: HelpSpec {
         unique_examples: KILO_HELP_EXAMPLES,
@@ -810,8 +1688,13 @@ pub static ANTIGRAVITY: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
     },
     instance_state_env: &["ANTIGRAVITY_EXECUTABLE_DATA_DIR", "GEMINI_PTY_INFO"],
+    detection: DetectionSpec {
+        markers: &[EnvPredicate::set("ANTIGRAVITY_AGENT")],
+        ..DetectionSpec::NONE
+    },
     hooks: HooksSpec {
         names: GEMINI_HOOKS,
         // Antigravity reuses Gemini hook names; routing resolves those names
@@ -838,9 +1721,11 @@ pub static ANTIGRAVITY: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 90,
         background: BackgroundMode::HeadlessPty,
     },
+    args: &ANTIGRAVITY_RESUME_FLAGS,
     resume: Some(ResumeSpec {
         resume: ResumeArgs::Flag("--conversation"),
         fork: None,
+        merge: ResumeMerge::Prepend,
     }),
     help: HelpSpec {
         // Help lookup uses "agy" externally; the agy unique examples document
@@ -876,8 +1761,16 @@ pub static CURSOR: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
     },
     instance_state_env: &[],
+    detection: DetectionSpec {
+        markers: &[
+            EnvPredicate::set("CURSOR_AGENT"),
+            EnvPredicate::set("CURSOR_PROJECT_DIR"),
+        ],
+        ..DetectionSpec::NONE
+    },
     hooks: HooksSpec {
         names: CURSOR_HOOKS,
         shared_hooks_with: None,
@@ -901,6 +1794,7 @@ pub static CURSOR: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 90,
         background: BackgroundMode::HeadlessPty,
     },
+    args: &CURSOR_RESUME_FLAGS,
     resume: Some(ResumeSpec {
         resume: ResumeArgs::Flag("--resume"),
         // O2: cursor-agent has no native fork/branch primitive (only `--resume`
@@ -908,6 +1802,7 @@ pub static CURSOR: IntegrationSpec = IntegrationSpec {
         // simulating fork via resume+create-chat is deferred (not needed for
         // parity).
         fork: None,
+        merge: ResumeMerge::Prepend,
     }),
     help: HelpSpec {
         unique_examples: CURSOR_HELP_EXAMPLES,
@@ -938,8 +1833,16 @@ pub static KIMI: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
     },
     instance_state_env: &[],
+    detection: DetectionSpec {
+        markers: &[
+            EnvPredicate::equals("KIMI_CODE_CLI", "1"),
+            EnvPredicate::set("KIMI_SESSION_ID"),
+        ],
+        ..DetectionSpec::NONE
+    },
     hooks: HooksSpec {
         names: KIMI_HOOKS,
         shared_hooks_with: None,
@@ -967,6 +1870,7 @@ pub static KIMI: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 45,
         background: BackgroundMode::HeadlessPty,
     },
+    args: &KIMI_RESUME_FLAGS,
     resume: Some(ResumeSpec {
         // Use --session as it is the documented flag in kimi --help.
         resume: ResumeArgs::Flag("--session"),
@@ -974,6 +1878,7 @@ pub static KIMI: IntegrationSpec = IntegrationSpec {
         // command only (`kimi --fork` errors "unknown option"). Like
         // gemini/cursor/agy, leave fork unsupported.
         fork: None,
+        merge: ResumeMerge::Prepend,
     }),
     help: HelpSpec {
         unique_examples: KIMI_HELP_EXAMPLES,
@@ -1012,8 +1917,13 @@ pub static PI: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
     },
     instance_state_env: &[],
+    detection: DetectionSpec {
+        markers: &[EnvPredicate::equals("HCOM_PI", "1")],
+        clear_for_child: &["PI_CODING_AGENT", "PI_CODING_AGENT_SESSION_DIR"],
+    },
     hooks: HooksSpec {
         names: PI_HOOKS,
         shared_hooks_with: None,
@@ -1038,6 +1948,7 @@ pub static PI: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 45,
         background: BackgroundMode::HeadlessPty,
     },
+    args: &PI_RESUME_FLAGS,
     resume: Some(ResumeSpec {
         resume: ResumeArgs::Flag("--session"),
         // Pi's `--fork <id>` takes the session id as its value and is mutually
@@ -1046,6 +1957,7 @@ pub static PI: IntegrationSpec = IntegrationSpec {
         // `["--fork", <id>]` (replacing `--session`), not `["--session", <id>,
         // "--fork"]` which pi rejects.
         fork: Some(ForkArgs::Subcommand("--fork")),
+        merge: ResumeMerge::Prepend,
     }),
     help: HelpSpec {
         unique_examples: PI_HELP_EXAMPLES,
@@ -1084,8 +1996,13 @@ pub static OMP: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
     },
     instance_state_env: &[],
+    detection: DetectionSpec {
+        markers: &[EnvPredicate::equals("HCOM_OMP", "1")],
+        clear_for_child: &["PI_CODING_AGENT", "PI_CODING_AGENT_SESSION_DIR"],
+    },
     hooks: HooksSpec {
         names: OMP_HOOKS,
         shared_hooks_with: None,
@@ -1114,6 +2031,7 @@ pub static OMP: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 45,
         background: BackgroundMode::HeadlessPty,
     },
+    args: &OMP_RESUME_FLAGS,
     resume: Some(ResumeSpec {
         resume: ResumeArgs::Flag("--resume"),
         // Top-level `omp --help` omits `--fork`, but the flag is real: it has
@@ -1125,6 +2043,7 @@ pub static OMP: IntegrationSpec = IntegrationSpec {
         // `["--fork", <id>]` (replacing `--resume`), not `["--resume", <id>,
         // "--fork"]`. Must not degrade `hcom f` into a plain `--resume`.
         fork: Some(ForkArgs::Subcommand("--fork")),
+        merge: ResumeMerge::Prepend,
     }),
     help: HelpSpec {
         unique_examples: OMP_HELP_EXAMPLES,
@@ -1155,8 +2074,19 @@ pub static HERMES: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
     },
     instance_state_env: &[],
+    detection: DetectionSpec {
+        // Hermes sets these in its own env, so its terminal children and the
+        // plugin's RPCs carry them. Gateway terminals export HERMES_SESSION_ID
+        // empty; HERMES_AGENT still identifies them.
+        markers: &[
+            EnvPredicate::non_empty("HERMES_SESSION_ID"),
+            EnvPredicate::non_empty("HERMES_AGENT"),
+        ],
+        ..DetectionSpec::NONE
+    },
     hooks: HooksSpec {
         names: HERMES_HOOKS,
         shared_hooks_with: None,
@@ -1182,10 +2112,12 @@ pub static HERMES: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 90,
         background: BackgroundMode::HeadlessPty,
     },
+    args: &HERMES_ARG_FLAGS,
     resume: Some(ResumeSpec {
         resume: ResumeArgs::Flag("--resume"),
         // Hermes has no fork flag (only an interactive /branch).
         fork: None,
+        merge: ResumeMerge::Append,
     }),
     help: HelpSpec {
         unique_examples: HERMES_HELP_EXAMPLES,
@@ -1216,9 +2148,11 @@ pub static COPILOT: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 60,
         console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
     },
     // hcom's per-launch delivery mode; a nested `hcom copilot` decides its own.
     instance_state_env: &["HCOM_COPILOT_EXT_DELIVERY"],
+    detection: DetectionSpec::NONE,
     hooks: HooksSpec {
         names: COPILOT_HOOKS,
         shared_hooks_with: None,
@@ -1242,9 +2176,11 @@ pub static COPILOT: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 90,
         background: BackgroundMode::HeadlessPty,
     },
+    args: &COPILOT_RESUME_FLAGS,
     resume: Some(ResumeSpec {
         resume: ResumeArgs::Flag("--resume"),
         fork: None,
+        merge: ResumeMerge::Prepend,
     }),
     help: HelpSpec {
         unique_examples: COPILOT_HELP_EXAMPLES,
@@ -1274,6 +2210,9 @@ pub static QODER: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 60,
         console_input: ConsoleInput::Vt,
+        // Qoder 1.1.65 submits the text twice when Enter follows it within a
+        // few tens of ms as a separate write; 100ms measured, plus margin.
+        pre_enter_settle_ms: 250,
     },
     // Qoder's own session env vars are read as input on a fresh start and are
     // instance-specific. `QODER_CONFIG_DIR` is deliberately not here: it is a
@@ -1283,6 +2222,12 @@ pub static QODER: IntegrationSpec = IntegrationSpec {
         "QODER_SESSION_NAME",
         "QODER_WORKING_DIR",
     ],
+    detection: DetectionSpec {
+        // Set in its Bash tool. Its hook processes also get CLAUDE_PROJECT_DIR,
+        // which is deliberately not a Claude marker.
+        markers: &[EnvPredicate::set("QODER_CLI")],
+        clear_for_child: &["QODER_PID"],
+    },
     hooks: HooksSpec {
         names: QODER_HOOKS,
         shared_hooks_with: None,
@@ -1306,9 +2251,11 @@ pub static QODER: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 90,
         background: BackgroundMode::HeadlessPty,
     },
+    args: &QODER_RESUME_FLAGS,
     resume: Some(ResumeSpec {
         resume: ResumeArgs::Flag("--resume"),
         fork: Some(ForkArgs::AppendFlag("--fork-session")),
+        merge: ResumeMerge::Prepend,
     }),
     help: HelpSpec {
         unique_examples: QODER_HELP_EXAMPLES,
@@ -1337,9 +2284,17 @@ pub static GROK: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 10,
         console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
     },
     // Session id is instance-specific and would corrupt a same-tool child launch.
     instance_state_env: &["GROK_SESSION_ID"],
+    detection: DetectionSpec {
+        markers: &[
+            EnvPredicate::set("GROK_SESSION_ID"),
+            EnvPredicate::set("GROK_HOOK_EVENT"),
+        ],
+        clear_for_child: &["GROK_HOOK_NAME", "GROK_AGENT", "GROK_LEADER_SOCKET"],
+    },
     hooks: HooksSpec {
         names: GROK_HOOKS,
         shared_hooks_with: None,
@@ -1364,9 +2319,11 @@ pub static GROK: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 45,
         background: BackgroundMode::HeadlessPty,
     },
+    args: &GROK_RESUME_FLAGS,
     resume: Some(ResumeSpec {
         resume: ResumeArgs::Flag("--resume"),
         fork: Some(ForkArgs::AppendFlag("--fork-session")),
+        merge: ResumeMerge::Prepend,
     }),
     help: HelpSpec {
         unique_examples: GROK_HELP_EXAMPLES,
@@ -1393,8 +2350,10 @@ pub static ADHOC: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 60,
         console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
     },
     instance_state_env: &[],
+    detection: DetectionSpec::NONE,
     hooks: HooksSpec {
         names: &[],
         shared_hooks_with: None,
@@ -1420,6 +2379,7 @@ pub static ADHOC: IntegrationSpec = IntegrationSpec {
         inline_ready_wait_secs: 45,
         background: BackgroundMode::Unsupported,
     },
+    args: &ArgFlags::EMPTY,
     resume: None,
     help: HelpSpec {
         unique_examples: &[],
@@ -1497,6 +2457,237 @@ pub fn released_background_tool_names() -> Vec<&'static str> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn integrations_conform_across_registries() {
+        use crate::config::{HcomConfig, user_field};
+        use crate::launcher::LaunchTool;
+        use crate::shared::tool_detection::detect_tool;
+        use crate::tui::model::{next_launch_tool, prev_launch_tool};
+        use std::collections::{HashMap, HashSet};
+
+        let mut names = HashMap::new();
+        let mut forward = HashSet::new();
+        let mut backward = HashSet::new();
+        for (seen, step) in [
+            (&mut forward, next_launch_tool as fn(Tool) -> Tool),
+            (&mut backward, prev_launch_tool as fn(Tool) -> Tool),
+        ] {
+            let mut current = Tool::Claude;
+            while seen.insert(current) {
+                current = step(current);
+            }
+            assert_eq!(current, Tool::Claude, "TUI cycle did not close");
+        }
+
+        for spec in ALL {
+            for name in std::iter::once(&spec.name).chain(spec.aliases.iter()) {
+                assert_eq!(
+                    names.insert(*name, spec.tool),
+                    None,
+                    "{}: duplicate name or alias {name}",
+                    spec.name
+                );
+                assert_eq!(
+                    name.parse::<Tool>().ok(),
+                    Some(spec.tool),
+                    "{}: Tool cannot parse {name}",
+                    spec.name
+                );
+                if spec.tool != Tool::Adhoc {
+                    assert_eq!(
+                        LaunchTool::from_str(name).ok().map(|t| t.tool()),
+                        Some(spec.tool),
+                        "{}: LaunchTool cannot parse {name}",
+                        spec.name
+                    );
+                }
+            }
+            for hook in spec.hooks.names {
+                assert_eq!(
+                    Tool::from_hook_name(hook),
+                    Some(spec.hooks.shared_hooks_with.unwrap_or(spec.tool)),
+                    "{}: hook {hook} routes to wrong tool",
+                    spec.name
+                );
+            }
+            if let Some(env) = spec.launch.args_env {
+                let key = format!("{}_args", spec.name);
+                let field = user_field(&key)
+                    .unwrap_or_else(|| panic!("{}: missing config key {key}", spec.name));
+                assert_eq!(field.env, env, "{}: args env mapping", spec.name);
+                assert_eq!(
+                    field.toml,
+                    format!("launch.{}.args", spec.name),
+                    "{}: args TOML mapping",
+                    spec.name
+                );
+                let mut config = HcomConfig::default();
+                config.set_field(&key, "--model 'test model'").unwrap();
+                assert_eq!(
+                    config.get_field(&key).as_deref(),
+                    Some("--model 'test model'"),
+                    "{}: args get/set round-trip",
+                    spec.name
+                );
+                assert_eq!(
+                    config.tool_args(spec.tool),
+                    "--model 'test model'",
+                    "{}: args accessor",
+                    spec.name
+                );
+                assert_eq!(
+                    config.to_env_dict().get(env).map(String::as_str),
+                    Some("--model 'test model'"),
+                    "{}: args env export",
+                    spec.name
+                );
+                let vars = HashMap::from([(env.to_string(), "--model from-env".to_string())]);
+                let (loaded, errors) = HcomConfig::load_from_sources(&HashMap::new(), Some(&vars));
+                assert!(
+                    errors.is_empty(),
+                    "{}: args env load errors {errors:?}",
+                    spec.name
+                );
+                assert_eq!(
+                    loaded.tool_args(spec.tool),
+                    "--model from-env",
+                    "{}: args env load",
+                    spec.name
+                );
+                let content = format!("[launch.{}]\nargs = \"--model from-toml\"\n", spec.name);
+                let (values, errors) = crate::config::toml_values_from_str(&content);
+                assert!(
+                    errors.is_empty(),
+                    "{}: args TOML parse errors {errors:?}",
+                    spec.name
+                );
+                let (loaded, errors) =
+                    HcomConfig::load_from_sources(&values, Some(&HashMap::new()));
+                assert!(
+                    errors.is_empty(),
+                    "{}: args TOML load errors {errors:?}",
+                    spec.name
+                );
+                assert_eq!(
+                    loaded.tool_args(spec.tool),
+                    "--model from-toml",
+                    "{}: args TOML load",
+                    spec.name
+                );
+                config.set_field(&key, "'unclosed").unwrap();
+                assert!(
+                    config.collect_errors().contains_key(&key),
+                    "{}: args quoting validation missing",
+                    spec.name
+                );
+                assert!(
+                    crate::commands::config::config_help(env).is_some(),
+                    "{}: args help missing",
+                    spec.name
+                );
+            }
+            if spec.tool == Tool::Adhoc {
+                continue;
+            }
+            assert!(
+                forward.contains(&spec.tool),
+                "{}: missing from next TUI cycle",
+                spec.name
+            );
+            assert!(
+                backward.contains(&spec.tool),
+                "{}: missing from prev TUI cycle",
+                spec.name
+            );
+            assert_eq!(
+                detect_tool(&HashMap::from([(
+                    "HCOM_TOOL".to_string(),
+                    spec.name.to_string()
+                )])),
+                spec.tool,
+                "{}: HCOM_TOOL detection failed",
+                spec.name
+            );
+            let expected_per_run = match spec.tool {
+                Tool::Claude
+                | Tool::Codex
+                | Tool::OpenCode
+                | Tool::Kilo
+                | Tool::Pi
+                | Tool::Omp
+                | Tool::Copilot
+                | Tool::Qoder
+                | Tool::Grok => true,
+                Tool::Gemini | Tool::Antigravity | Tool::Cursor | Tool::Kimi | Tool::Hermes => {
+                    false
+                }
+                Tool::Adhoc => unreachable!(),
+            };
+            let per_run = crate::hooks::runtime::adapter(spec.tool).is_some();
+            assert_eq!(
+                per_run, expected_per_run,
+                "{}: runtime adapter registration disagrees with hook lifecycle",
+                spec.name
+            );
+            let persistent = spec.tool.hook_installer().is_some();
+            assert_ne!(
+                per_run, persistent,
+                "{}: must have exactly one runtime adapter or persistent verify/setup registration",
+                spec.name
+            );
+        }
+    }
+
+    #[test]
+    fn resume_flag_tables_are_canonical() {
+        for spec in ALL.iter().filter(|s| s.tool != Tool::Adhoc) {
+            let resume = spec
+                .resume
+                .as_ref()
+                .unwrap_or_else(|| panic!("{}: missing resume spec", spec.name));
+            let flags = spec.args;
+            let selectors = [
+                match resume.resume {
+                    ResumeArgs::Flag(flag) => Some(flag),
+                    ResumeArgs::Subcommand(_) => None,
+                },
+                match resume.fork {
+                    Some(ForkArgs::AppendFlag(flag)) => Some(flag),
+                    Some(ForkArgs::Subcommand(_)) => None,
+                    None => None,
+                },
+            ];
+            for selector in selectors.into_iter().flatten() {
+                assert!(
+                    flags.drop.contains(&selector),
+                    "{}: resume flags must drop a saved {selector}",
+                    spec.name
+                );
+            }
+            let tables = [
+                flags.value,
+                flags.multi_value,
+                flags.boolean,
+                flags.drop,
+                flags.repeatable,
+            ];
+            for name in tables.iter().flat_map(|t| t.iter()) {
+                assert!(
+                    !flags.aliases.iter().any(|(short, _)| short == name),
+                    "{}: resume flag table lists alias {name}; use the long form",
+                    spec.name
+                );
+            }
+            for name in flags.repeatable {
+                assert!(
+                    flags.value.contains(name) || flags.multi_value.contains(name),
+                    "{}: repeatable {name} has no value arity",
+                    spec.name
+                );
+            }
+        }
+    }
 
     #[test]
     fn kimi_initial_prompt_is_explicitly_unsupported() {
@@ -1807,33 +2998,6 @@ mod tests {
                     "alias help for {alias} must start with 'Usage:'"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn drift_released_tools_have_hook_dispatch() {
-        // Every released hook-bearing tool is either per-run (it has a
-        // runtime adapter) or persistent, in which case it must round-trip
-        // through Tool's install ops: settings_path resolves to a non-empty
-        // path and verify_hooks_installed() can be called without panicking.
-        // Borrowed-hooks specs (Antigravity → Gemini) are checked via their
-        // owning Tool — Antigravity has its own hook module but borrows the
-        // hook command names.
-        for spec in ALL {
-            if !spec.released || spec.hooks.names.is_empty() {
-                continue;
-            }
-            if crate::hooks::runtime::is_per_run(spec.tool) {
-                continue;
-            }
-            let path = spec.tool.hooks_settings_path();
-            assert!(
-                !path.is_empty(),
-                "{}: Tool::hooks_settings_path() must not be empty for a hook-bearing released tool",
-                spec.name
-            );
-            // verify is a read-only check; just confirm it doesn't panic.
-            let _ = spec.tool.verify_hooks_installed(false);
         }
     }
 

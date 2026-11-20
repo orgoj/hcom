@@ -272,7 +272,7 @@ pub(crate) fn prepare_launch_execution(
     // Print mode needs stream-json for the stop-hook loop. Keep this deliberately
     // grammar-free: hcom appends its required defaults and lets Claude resolve
     // duplicates or reject incompatible combinations.
-    if matches!(tool, LaunchTool::Claude | LaunchTool::ClaudePty)
+    if tool.tool() == crate::tool::Tool::Claude
         && background
         && args_contain_any(&merged_args, &["-p", "--print"])
     {
@@ -400,22 +400,12 @@ pub(crate) fn print_launch_preview(preview: LaunchPreview<'_>) {
         .ok()
         .and_then(|t| t.spec().launch.args_env);
     let env_args = if preview.show_config_args {
-        match preview.tool {
-            "claude" => preview.config.claude_args.as_str(),
-            "gemini" => preview.config.gemini_args.as_str(),
-            "codex" => preview.config.codex_args.as_str(),
-            "opencode" => preview.config.opencode_args.as_str(),
-            "kilo" | "kilocode" => preview.config.kilo_args.as_str(),
-            "pi" | "pi-agent" => preview.config.pi_args.as_str(),
-            "omp" | "omp-agent" => preview.config.omp_args.as_str(),
-            "cursor" | "cursor-agent" => preview.config.cursor_args.as_str(),
-            "copilot" => preview.config.copilot_args.as_str(),
-            "kimi" => preview.config.kimi_args.as_str(),
-            "qoder" | "qodercli" => preview.config.qoder_args.as_str(),
-            "grok" | "grok-build" => preview.config.grok_args.as_str(),
-            "hermes" => preview.config.hermes_args.as_str(),
-            _ => "",
-        }
+        preview
+            .tool
+            .parse::<crate::tool::Tool>()
+            .ok()
+            .map(|tool| preview.config.tool_args(tool))
+            .unwrap_or("")
     } else {
         ""
     };
@@ -488,7 +478,7 @@ pub(crate) fn print_launch_preview(preview: LaunchPreview<'_>) {
         }
         if !env_args.is_empty() && !preview.args.is_empty() {
             println!(
-                "  (config args are passed first, then CLI args; the tool resolves duplicates)"
+                "  (CLI overrides known singleton defaults; other args pass through in order)"
             );
         }
     }
@@ -619,9 +609,9 @@ fn parse_launch_argv(argv: &[String]) -> Result<(usize, String, HcomLaunchFlags,
     Ok((count, tool, flags, tool_args))
 }
 
-/// Merge env config args with CLI args via tool-specific parsers.
-fn append_config_args(config_args: &str, cli_args: &[String]) -> Vec<String> {
-    let mut tokens = if config_args.is_empty() {
+/// Split configured defaults before composing explicit arguments.
+fn config_arg_tokens(config_args: &str) -> Vec<String> {
+    if config_args.is_empty() {
         Vec::new()
     } else {
         // Don't silently drop hand-edited config args on a parse error (e.g. an
@@ -631,9 +621,7 @@ fn append_config_args(config_args: &str, cli_args: &[String]) -> Vec<String> {
             eprintln!("hcom: ignoring malformed configured args ({err}): {config_args}");
             Vec::new()
         })
-    };
-    tokens.extend(cli_args.iter().cloned());
-    tokens
+    }
 }
 
 pub(crate) fn merge_tool_args(
@@ -641,33 +629,11 @@ pub(crate) fn merge_tool_args(
     cli_args: &[String],
     config: &HcomConfig,
 ) -> Vec<String> {
-    match tool {
-        LaunchTool::Claude | LaunchTool::ClaudePty => {
-            append_config_args(&config.claude_args, cli_args)
-        }
-        LaunchTool::Gemini => append_config_args(&config.gemini_args, cli_args),
-        LaunchTool::Codex => append_config_args(&config.codex_args, cli_args),
-        LaunchTool::Cursor => {
-            // env config args first, explicit CLI args last (CLI wins under
-            // commander.js last-wins). Print-mode conflicts are rejected by the
-            // unified launcher so their meaning is never silently changed.
-            append_config_args(&config.cursor_args, cli_args)
-        }
-        LaunchTool::Copilot => append_config_args(&config.copilot_args, cli_args),
-        LaunchTool::Grok => append_config_args(&config.grok_args, cli_args),
-        LaunchTool::Pi => append_config_args(&config.pi_args, cli_args),
-        LaunchTool::Omp => append_config_args(&config.omp_args, cli_args),
-        LaunchTool::Hermes => append_config_args(&config.hermes_args, cli_args),
-        LaunchTool::OpenCode => append_config_args(&config.opencode_args, cli_args),
-        LaunchTool::Kilo => append_config_args(&config.kilo_args, cli_args),
-        LaunchTool::Kimi => append_config_args(&config.kimi_args, cli_args),
-        LaunchTool::Qoder => append_config_args(&config.qoder_args, cli_args),
-        LaunchTool::Antigravity => {
-            // IntegrationSpec.launch.args_env is explicitly None: Antigravity
-            // has no persisted *_args config to merge.
-            cli_args.to_vec()
-        }
-    }
+    crate::tools::argument_overrides::override_args(
+        tool.tool(),
+        &config_arg_tokens(config.tool_args(tool.tool())),
+        cli_args,
+    )
 }
 
 fn args_contain_any(args: &[String], needles: &[&str]) -> bool {
@@ -676,24 +642,10 @@ fn args_contain_any(args: &[String], needles: &[&str]) -> bool {
 
 /// Check if args indicate background/headless mode.
 pub(crate) fn is_background_from_args(tool: &LaunchTool, args: &[String]) -> bool {
-    match tool {
-        LaunchTool::Claude | LaunchTool::ClaudePty => args_contain_any(args, &["-p", "--print"]),
-        // These tools are always hosted in hcom's PTY. Their native
-        // non-interactive modes are rejected by validate_tool_args.
-        LaunchTool::Gemini
-        | LaunchTool::Codex
-        | LaunchTool::OpenCode
-        | LaunchTool::Kilo
-        | LaunchTool::Pi
-        | LaunchTool::Antigravity
-        | LaunchTool::Cursor
-        | LaunchTool::Kimi
-        | LaunchTool::Copilot
-        | LaunchTool::Qoder
-        | LaunchTool::Grok
-        | LaunchTool::Omp
-        | LaunchTool::Hermes => false,
-    }
+    // Other tools are always hosted in hcom's PTY. Their native
+    // non-interactive modes are rejected by validate_tool_args.
+    tool.spec().launch.background == crate::integration_spec::BackgroundMode::NativePrint
+        && args_contain_any(args, &["-p", "--print"])
 }
 
 pub(crate) fn load_hcom_config() -> HcomConfig {
@@ -1162,6 +1114,36 @@ mod tests {
     #[test]
     fn test_parse_launch_argv_empty_fails() {
         assert!(parse_launch_argv(&[]).is_err());
+    }
+
+    #[test]
+    fn explicit_args_override_configured_singletons_and_preserve_config_overrides() {
+        let mut config = HcomConfig::default();
+        config
+            .set_field("codex_args", "-m old -s read-only -c key=1")
+            .unwrap();
+        assert_eq!(
+            merge_tool_args(
+                &lt("codex"),
+                &s(&[
+                    "--model=new",
+                    "--sandbox",
+                    "workspace-write",
+                    "--config",
+                    "key=2"
+                ]),
+                &config
+            ),
+            s(&[
+                "-c",
+                "key=1",
+                "--model=new",
+                "--sandbox",
+                "workspace-write",
+                "--config",
+                "key=2"
+            ])
+        );
     }
 
     #[test]
