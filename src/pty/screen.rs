@@ -1080,11 +1080,7 @@ impl ScreenTracker {
 
         // Fallback when cursor is not on prompt row (e.g. test frames with trailing \r\n):
         // All dim -> placeholder
-        if dim_count > 0 && non_dim_count == 0 {
-            return true;
-        }
-
-        false
+        dim_count > 0 && non_dim_count == 0
     }
 
     /// True when Claude's live input box is the native new-session dispatcher.
