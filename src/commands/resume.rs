@@ -256,7 +256,7 @@ pub fn run_local_resume_result(
     flags: &GlobalFlags,
 ) -> Result<LaunchResult> {
     let (_, plan) = resolve_name_to_plan(db, name, fork, extra_args, flags)?;
-    execute_prepared_resume_result(db, &plan)
+    execute_prepared_resume_result(db, &plan, false)
 }
 
 /// Walk the resume/fork resolution chain once, in a single place:
@@ -684,6 +684,7 @@ fn prepare_resume_plan_from_source(
             // reset; don't dilute it with a reply-handoff suffix. Adoption-fork
             // has no identity-reset prompt, so normal handoff rules apply.
             append_reply_handoff,
+            inline_readiness_wait: false,
         },
         session_id,
         tracked_fork_identity,
@@ -734,7 +735,11 @@ fn execute_prepared_resume(
     print_feedback_now: bool,
     inline_readiness_wait_secs: Option<u64>,
 ) -> Result<i32> {
-    let result = execute_prepared_resume_result(db, plan)?;
+    let result = execute_prepared_resume_result(
+        db,
+        plan,
+        print_feedback_now && inline_readiness_wait_secs.is_some(),
+    )?;
 
     if print_feedback_now {
         let output = LaunchOutputContext {
@@ -772,8 +777,13 @@ fn execute_prepared_resume(
     Ok(if result.launched > 0 { 0 } else { 1 })
 }
 
-fn execute_prepared_resume_result(db: &HcomDb, plan: &PreparedResume) -> Result<LaunchResult> {
-    let launch = prepare_launch_for_execution(db, plan)?;
+fn execute_prepared_resume_result(
+    db: &HcomDb,
+    plan: &PreparedResume,
+    inline_readiness_wait: bool,
+) -> Result<LaunchResult> {
+    let mut launch = prepare_launch_for_execution(db, plan)?;
+    launch.inline_readiness_wait = inline_readiness_wait;
     launcher::launch(db, launch)
 }
 

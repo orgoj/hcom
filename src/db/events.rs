@@ -315,6 +315,11 @@ impl HcomDb {
         if expected == 0 {
             return Ok(());
         }
+        // The launcher's command waited for readiness and printed the outcome;
+        // a message on top would cost the launcher a turn for nothing.
+        if data.get("inline_readiness_wait").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(());
+        }
 
         // Count ready events with matching batch_id
         let ready_count: i64 = self.conn.query_row(
@@ -723,6 +728,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+
+        cleanup_test_db(db_path);
+    }
+
+    #[test]
+    fn test_batch_ready_message_skipped_after_inline_readiness_wait() {
+        let (db, db_path) = setup_full_test_db();
+        let ready_messages = |batch: &str| -> i64 {
+            db.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events
+                     WHERE type = 'message' AND instance = 'sys_[hcom-launcher]'
+                       AND json_extract(data, '$.text') LIKE ?",
+                    [format!("%instances ready%batch: {batch})")],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        for (batch, inline) in [("b-inline", true), ("b-async", false)] {
+            db.log_event(
+                "life",
+                "leku",
+                &serde_json::json!({"action": "batch_launched", "batch_id": batch,
+                    "launched": 1, "inline_readiness_wait": inline}),
+            )
+            .unwrap();
+            db.log_event(
+                "life",
+                "para",
+                &serde_json::json!({"action": "ready", "batch_id": batch}),
+            )
+            .unwrap();
+            db.check_batch_completion("leku", batch).unwrap();
+        }
+
+        assert_eq!(ready_messages("b-inline"), 0);
+        assert_eq!(ready_messages("b-async"), 1);
 
         cleanup_test_db(db_path);
     }

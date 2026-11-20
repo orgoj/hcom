@@ -102,7 +102,7 @@ You MUST use `hcom <cmd+flags> --name {instance_name}` for all hcom commands:
 - Handoff context: bundle prepare
 - Spawn agents: [num] <{launch_tools}> [--tag labelOrGroup] [--hcom-prompt 'task']
   Example: `hcom 1 claude --tag cool --hcom-prompt 'task'`{handoff_result}
-  Without --hcom-prompt: you get auto notify <hcom> when ready, then use hcom send
+  Without --hcom-prompt: 1 agent: the command waits until ready; more: <hcom> notify when ready; then use hcom send
   Resume: hcom r <name> [args] | Fork: hcom f <name> [args] | Kill: hcom kill <name(s)>
   each supports --help (set prompt, system, background, forward args, etc)
 - Run workflows: run <script> [args] [--help]
@@ -1000,7 +1000,7 @@ mod tests {
         let result = render_bootstrap_with_exclusions(&db, &ctx, "luna", "claude", false, &handoff);
         assert!(result.contains("Example: `hcom 1 claude --tag cool --hcom-prompt 'task'`"));
         assert!(!result.contains(HANDOFF_RESULT));
-        assert!(result.contains("Without --hcom-prompt: you get auto notify <hcom> when ready"));
+        assert!(result.contains("Without --hcom-prompt: 1 agent: the command waits until ready"));
         assert!(result.contains("## NOTES (take precedence over all other hcom instructions)"));
 
         let all = parse_excluded_parts("all").unwrap();

@@ -242,6 +242,7 @@ pub fn run(argv: &[String], flags: &GlobalFlags) -> Result<i32> {
             skip_validation: false,
             terminal,
             append_reply_handoff: true,
+            inline_readiness_wait: output.inline_readiness_wait_secs.is_some(),
         },
     )?;
 
@@ -900,6 +901,7 @@ fn print_launch_feedback(
             background: ctx.background,
             terminal_mode: &terminal_mode,
             terminal_auto_detected,
+            inline_readiness_wait: ctx.inline_readiness_wait_secs.is_some(),
         },
     );
     Ok(())

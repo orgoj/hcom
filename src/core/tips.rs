@@ -12,6 +12,8 @@ pub struct LaunchTipsContext<'a> {
     pub background: bool,
     pub terminal_mode: &'a str,
     pub terminal_auto_detected: bool,
+    /// The command waits for readiness itself; no ready message follows.
+    pub inline_readiness_wait: bool,
 }
 
 /// Centralized tip text.
@@ -146,7 +148,7 @@ pub fn print_launch_tips(db: &HcomDb, ctx: LaunchTipsContext<'_>) {
         ));
     }
 
-    if inside_tool && ctx.launcher_participating {
+    if inside_tool && ctx.launcher_participating && !ctx.inline_readiness_wait {
         once(
             db,
             &mut tips,

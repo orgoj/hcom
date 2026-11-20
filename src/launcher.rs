@@ -171,6 +171,9 @@ pub struct LaunchParams {
     pub skip_validation: bool,
     pub terminal: Option<String>,
     pub append_reply_handoff: bool,
+    /// The launching command waits for readiness itself and prints the outcome,
+    /// so no "All N instances ready" message is sent to the launcher.
+    pub inline_readiness_wait: bool,
 }
 
 impl Default for LaunchParams {
@@ -196,6 +199,7 @@ impl Default for LaunchParams {
             skip_validation: false,
             terminal: None,
             append_reply_handoff: true,
+            inline_readiness_wait: false,
         }
     }
 }
@@ -2603,6 +2607,7 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
             "launched": launched,
             "failed": failed,
             "background": params.background,
+            "inline_readiness_wait": params.inline_readiness_wait,
             "tag": effective_tag,
             "instances": handles
                 .iter()
