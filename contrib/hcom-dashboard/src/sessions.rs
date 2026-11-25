@@ -38,6 +38,11 @@ pub struct SessionInfo {
     pub title: String,
     /// Arguments hcom launched the CLI with (empty: none recorded).
     pub launch_args: Vec<String>,
+    /// hcom instance name that ran the session.
+    pub instance: String,
+    /// A live instance (`hcom list`) runs it; an open `created` without a
+    /// live instance (renamed, lost stop event) is not live.
+    pub live: bool,
 }
 
 /// The running session as `hcom list --json` reports it.
@@ -140,6 +145,7 @@ pub fn parse_sessions(
                         } else {
                             String::new()
                         },
+                        instance: inst.clone(),
                         ..Default::default()
                     },
                 );
@@ -169,6 +175,7 @@ pub fn parse_sessions(
                     ..Default::default()
                 });
                 cur.end_ts = Some(ts);
+                cur.instance = inst.clone();
                 let (reason, by) = (field("reason"), field("by"));
                 cur.end_reason = if is_handoff {
                     "handoff".into()
@@ -200,6 +207,7 @@ pub fn parse_sessions(
             cur.tool = l.tool.clone();
             cur.directory = l.directory.clone();
             cur.launch_args = l.launch_args.clone();
+            cur.live = true;
         }
         sessions.push(cur);
     }
@@ -304,10 +312,18 @@ impl SessionInfo {
         Ok(())
     }
 
-    /// Why Resume is disabled, or Ok.
-    pub fn can_resume(&self, agent_running: bool) -> Result<(), String> {
-        if agent_running {
-            return Err("the agent is running".into());
+    /// Why Resume is disabled, or Ok. Off only while a live session of
+    /// `sessions` has the same id, or runs under the same instance name
+    /// (`hcom r` refuses a running instance); another instance of the agent
+    /// running does not matter (TASK-77.112).
+    pub fn can_resume(&self, sessions: &[SessionInfo]) -> Result<(), String> {
+        for s in sessions.iter().filter(|s| s.live) {
+            if !self.session_id.is_empty() && s.session_id == self.session_id {
+                return Err("this session is running".into());
+            }
+            if !self.instance.is_empty() && s.instance == self.instance {
+                return Err(format!("{} is running", self.instance));
+            }
         }
         self.launchable(RESUME_TOOLS)
     }

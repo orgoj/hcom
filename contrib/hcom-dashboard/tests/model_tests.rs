@@ -13458,6 +13458,16 @@ fn test_task_77_69_parse_sessions_from_events() {
     // Without `hcom list` data the running session has no session id.
     let s = parse_sessions(a, &life, &msgs, &[], now);
     assert_eq!(s[0].session_id, "");
+    // An open `created` without a live instance (renamed, lost stop event)
+    // is not live and does not block Resume of the name (TASK-77.112).
+    assert!(!s[0].live);
+    let older = s[2].can_resume(&s);
+    assert!(
+        older.as_ref().is_err_and(|e| !e.contains("running")),
+        "{older:?}"
+    );
+    let with_live = parse_sessions(a, &life, &msgs, std::slice::from_ref(&live), now);
+    assert!(with_live[0].live && !with_live[1].live && !with_live[2].live);
 }
 
 /// A session overlaps the window when it runs at any moment of it; a
@@ -13484,31 +13494,75 @@ fn test_task_77_69_session_window_overlap() {
     assert!(!running.overlaps(Some(1001), None, 1000));
 }
 
-/// Resume needs a stopped agent, a session id, a transcript on disk and a
-/// tool that resumes by id; Fork the same except the running check.
+/// Resume needs a session no running instance holds, a session id, a
+/// transcript on disk and a tool that resumes by id; Fork the same except the
+/// running check. Another running session of the agent does not block Resume
+/// (TASK-77.112).
 #[test]
 fn test_task_77_69_resume_and_fork_availability() {
     use hcom_dashboard::sessions::SessionInfo;
 
     let ok = SessionInfo {
+        end_ts: Some(5),
         session_id: "sid".into(),
         transcript_size: Some(10),
         tool: "claude".into(),
         ..Default::default()
     };
-    assert_eq!(ok.can_resume(false), Ok(()));
+    assert_eq!(ok.can_resume(&[]), Ok(()));
     assert_eq!(ok.can_fork(), Ok(()));
-    assert_eq!(ok.can_resume(true), Err("the agent is running".into()));
+    let running_same = SessionInfo {
+        end_ts: None,
+        live: true,
+        ..ok.clone()
+    };
+    let running_other = SessionInfo {
+        session_id: "other".into(),
+        ..running_same.clone()
+    };
+    let all = [ok.clone(), running_same.clone(), running_other.clone()];
+    assert_eq!(
+        ok.can_resume(&all),
+        Err("this session is running".into()),
+        "an ended copy of a running session id is off too"
+    );
+    assert_eq!(
+        running_same.can_resume(&all),
+        Err("this session is running".into())
+    );
+    assert_eq!(
+        ok.can_resume(&[ok.clone(), running_other.clone()]),
+        Ok(()),
+        "another running instance of the agent does not block Resume"
+    );
+    let ended_main = SessionInfo {
+        instance: "main".into(),
+        ..ok.clone()
+    };
+    let main_running_other = SessionInfo {
+        instance: "main".into(),
+        ..running_other.clone()
+    };
+    let vypadek_running = SessionInfo {
+        instance: "main__vypadek".into(),
+        ..running_other.clone()
+    };
+    assert_eq!(
+        ended_main.can_resume(&[ended_main.clone(), main_running_other]),
+        Err("main is running".into()),
+        "hcom r refuses an instance that runs another session"
+    );
+    assert_eq!(
+        ended_main.can_resume(&[ended_main.clone(), vypadek_running]),
+        Ok(())
+    );
     assert_eq!(ok.can_fork(), Ok(()), "fork works while the agent runs");
 
     let no_sid = SessionInfo {
         session_id: String::new(),
         ..ok.clone()
     };
-    assert_eq!(
-        no_sid.can_resume(false),
-        Err("no session id recorded".into())
-    );
+    assert_eq!(no_sid.can_resume(&[]), Err("no session id recorded".into()));
     assert_eq!(no_sid.can_fork(), Err("no session id recorded".into()));
 
     let gone = SessionInfo {
@@ -13516,7 +13570,7 @@ fn test_task_77_69_resume_and_fork_availability() {
         ..ok.clone()
     };
     assert_eq!(
-        gone.can_resume(false),
+        gone.can_resume(&[]),
         Err("transcript not found on disk".into())
     );
     assert_eq!(gone.can_fork(), Err("transcript not found on disk".into()));
@@ -13525,13 +13579,13 @@ fn test_task_77_69_resume_and_fork_availability() {
         tool: "gemini".into(),
         ..ok.clone()
     };
-    assert_eq!(gemini.can_resume(false), Ok(()));
+    assert_eq!(gemini.can_resume(&[]), Ok(()));
     assert!(gemini.can_fork().is_err());
     let pi = SessionInfo {
         tool: "pi".into(),
         ..ok.clone()
     };
-    assert!(pi.can_resume(false).is_err());
+    assert!(pi.can_resume(&[]).is_err());
     assert!(pi.can_fork().is_err());
     for tool in ["codex", "opencode", "kilo"] {
         let s = SessionInfo {
@@ -13539,7 +13593,7 @@ fn test_task_77_69_resume_and_fork_availability() {
             ..ok.clone()
         };
         assert_eq!(
-            (s.can_resume(false), s.can_fork()),
+            (s.can_resume(&[]), s.can_fork()),
             (Ok(()), Ok(())),
             "{tool}"
         );
@@ -13750,11 +13804,11 @@ fn test_task_77_84_min_width_detail_panel_not_clipped_left() {
     }
 }
 
-/// A running agent's Sessions header says Resume is off; its Resume buttons
-/// stay disabled; a stopped agent has no such line (TASK-77.83).
+/// While the agent runs, only the Resume of its running session is disabled;
+/// an ended session stays resumable; a stopped agent's sessions are all
+/// resumable (TASK-77.112, replaces the TASK-77.83 agent-wide block).
 #[test]
-fn test_task_77_83_sessions_header_explains_resume_off() {
-    use hcom_dashboard::app::RESUME_OFF_TEXT;
+fn test_task_77_112_resume_off_only_for_the_running_session() {
     use hcom_dashboard::config::DashboardConfig;
     use hcom_dashboard::sessions::SessionInfo;
 
@@ -13763,13 +13817,20 @@ fn test_task_77_83_sessions_header_explains_resume_off() {
     ctx.enable_accesskit();
     let mut run = task_77_52_runner(ctx.clone());
     let now = chrono::Utc::now().timestamp() as u64;
-    let session = SessionInfo {
+    let ended = SessionInfo {
         start_ts: now - 1200,
         end_ts: Some(now - 600),
         session_id: "sid-1".into(),
         transcript_size: Some(10),
         tool: "claude".into(),
         ..Default::default()
+    };
+    let live = SessionInfo {
+        start_ts: now - 300,
+        end_ts: None,
+        live: true,
+        session_id: "sid-2".into(),
+        ..ended.clone()
     };
     for (agent, running) in [("agent_alpha", true), ("cat_beta", false)] {
         let row = app
@@ -13789,17 +13850,25 @@ fn test_task_77_83_sessions_header_explains_resume_off() {
         app.sessions_content = Some((
             app.selected_agent_name().unwrap(),
             app.selection_generation,
-            Ok(vec![session.clone()]),
+            Ok(if running {
+                vec![ended.clone(), live.clone()]
+            } else {
+                vec![ended.clone()]
+            }),
         ));
         run(&mut app, vec![]);
         let out = run(&mut app, vec![]);
-        let shown = out.shapes.iter().any(
-            |c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == RESUME_OFF_TEXT),
-        );
-        assert_eq!(shown, running, "{agent}");
-        let resume = widget_rects(&out, "Resume");
-        assert_eq!(resume.len(), 1, "{agent}");
-        assert_eq!(resume[0].1, running, "Resume disabled only while running");
+        let mut disabled: Vec<bool> = widget_rects(&out, "Resume")
+            .into_iter()
+            .map(|(_, d)| d)
+            .collect();
+        disabled.sort();
+        let expected = if running {
+            vec![false, true]
+        } else {
+            vec![false]
+        };
+        assert_eq!(disabled, expected, "{agent}");
     }
 }
 

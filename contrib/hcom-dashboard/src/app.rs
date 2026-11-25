@@ -686,9 +686,6 @@ pub fn recover_command(items: &[RecoverItem]) -> Option<Vec<String>> {
     Some(cmd)
 }
 
-/// Sessions header line while the agent runs (TASK-77.83).
-pub const RESUME_OFF_TEXT: &str = "agent is running — Resume is off (Fork works)";
-
 /// Normal window geometry: inner size and outer position (when known).
 type GeomKey = ([f32; 2], Option<[f32; 2]>);
 
@@ -3359,7 +3356,6 @@ impl HcomDashboardApp {
         let now_dt = chrono::Utc::now();
         let now = now_dt.timestamp().max(0) as u64;
         let (start, end) = self.window_bounds(now_dt);
-        let agent_running = self.selected_row().is_some_and(|r| r.is_running);
         let shown: Vec<&crate::sessions::SessionInfo> = sessions
             .iter()
             .filter(|s| s.overlaps(start, end, now))
@@ -3377,9 +3373,6 @@ impl HcomDashboardApp {
         if show_all {
             let _ = self.apply_message_range(MessageRange::Live { span_secs: None }, now_dt);
             self.save_state();
-        }
-        if agent_running {
-            ui.weak(RESUME_OFF_TEXT);
         }
         let mut restore = false;
         if let Some(r) = &self.graph_restore {
@@ -3558,7 +3551,7 @@ impl HcomDashboardApp {
                         };
                         ui.label(format!("partners: {partners}"));
                         ui.horizontal_wrapped(|ui| {
-                            let resume = s.can_resume(agent_running);
+                            let resume = s.can_resume(&sessions);
                             let r = ui.add_enabled(resume.is_ok(), egui::Button::new("Resume"));
                             if let Err(why) = &resume {
                                 r.clone().on_disabled_hover_text(why);
