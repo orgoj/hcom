@@ -13504,7 +13504,7 @@ fn test_task_77_69_resume_and_fork_availability() {
 
     let ok = SessionInfo {
         end_ts: Some(5),
-        session_id: "sid".into(),
+        session_id: "1260e66c-558f-45dc-ad5f-d0b5fc43fc33".into(),
         transcript_size: Some(10),
         tool: "claude".into(),
         ..Default::default()
@@ -13575,19 +13575,22 @@ fn test_task_77_69_resume_and_fork_availability() {
     );
     assert_eq!(gone.can_fork(), Err("transcript not found on disk".into()));
 
-    let gemini = SessionInfo {
-        tool: "gemini".into(),
-        ..ok.clone()
-    };
-    assert_eq!(gemini.can_resume(&[]), Ok(()));
-    assert!(gemini.can_fork().is_err());
-    let pi = SessionInfo {
-        tool: "pi".into(),
-        ..ok.clone()
-    };
-    assert!(pi.can_resume(&[]).is_err());
-    assert!(pi.can_fork().is_err());
-    for tool in ["codex", "opencode", "kilo"] {
+    for tool in [
+        "gemini",
+        "antigravity",
+        "cursor",
+        "kimi",
+        "hermes",
+        "copilot",
+    ] {
+        let s = SessionInfo {
+            tool: tool.into(),
+            ..ok.clone()
+        };
+        assert_eq!(s.can_resume(&[]), Ok(()), "{tool}");
+        assert!(s.can_fork().is_err(), "{tool} has no native fork");
+    }
+    for tool in ["codex", "opencode", "kilo", "pi", "omp", "qoder", "grok"] {
         let s = SessionInfo {
             tool: tool.into(),
             ..ok.clone()
@@ -13598,6 +13601,58 @@ fn test_task_77_69_resume_and_fork_availability() {
             "{tool}"
         );
     }
+    let adhoc = SessionInfo {
+        tool: "adhoc".into(),
+        ..ok.clone()
+    };
+    assert!(adhoc.can_resume(&[]).is_err() && adhoc.can_fork().is_err());
+
+    let ses = SessionInfo {
+        session_id: "ses_01JABCdef0123456789xyzXYZ".into(),
+        tool: "opencode".into(),
+        ..ok.clone()
+    };
+    assert_eq!((ses.can_resume(&[]), ses.can_fork()), (Ok(()), Ok(())));
+    let compact = SessionInfo {
+        session_id: "1260e66c558f45dcad5fd0b5fc43fc33".into(),
+        ..ok.clone()
+    };
+    assert_eq!(compact.can_resume(&[]), Ok(()), "hcom parses compact UUIDs");
+    // hcom r/f take anything else for an instance name (TASK-77.113).
+    let other_id = SessionInfo {
+        session_id: "sid".into(),
+        ..ok.clone()
+    };
+    let why = Err("session id sid is not one hcom r/f can target".to_string());
+    assert_eq!(other_id.can_resume(&[]), why);
+    assert_eq!(other_id.can_fork(), why);
+}
+
+/// The dashboard's Resume/Fork tool lists equal the tools whose hcom
+/// integration spec has `resume` / `resume.fork`, so a CLI hcom learns to
+/// resume or fork is offered at once (TASK-77.113).
+#[test]
+fn test_task_77_113_resume_fork_tools_match_hcom_integration_spec() {
+    use hcom_dashboard::sessions::{FORK_TOOLS, RESUME_TOOLS};
+
+    let spec = include_str!("../../../src/integration_spec.rs");
+    let (mut resume, mut fork) = (Vec::new(), Vec::new());
+    for block in spec.split(": IntegrationSpec = IntegrationSpec {").skip(1) {
+        let name = block
+            .split("\n    name: \"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .expect("spec name");
+        if block.contains("\n    resume: Some(") {
+            resume.push(name);
+        }
+        if block.contains("\n        fork: Some(") {
+            fork.push(name);
+        }
+    }
+    assert!(resume.len() > 10, "parsed {resume:?}");
+    assert_eq!(RESUME_TOOLS, resume.as_slice());
+    assert_eq!(FORK_TOOLS, fork.as_slice());
 }
 
 /// Sessions header copy: `N sessions` when all are shown, `1 of N sessions in
@@ -13820,7 +13875,7 @@ fn test_task_77_112_resume_off_only_for_the_running_session() {
     let ended = SessionInfo {
         start_ts: now - 1200,
         end_ts: Some(now - 600),
-        session_id: "sid-1".into(),
+        session_id: "11111111-0000-4000-8000-000000000001".into(),
         transcript_size: Some(10),
         tool: "claude".into(),
         ..Default::default()
@@ -13829,7 +13884,7 @@ fn test_task_77_112_resume_off_only_for_the_running_session() {
         start_ts: now - 300,
         end_ts: None,
         live: true,
-        session_id: "sid-2".into(),
+        session_id: "22222222-0000-4000-8000-000000000002".into(),
         ..ended.clone()
     };
     for (agent, running) in [("agent_alpha", true), ("cat_beta", false)] {
@@ -13886,7 +13941,7 @@ fn test_task_77_82_session_dialog_button_hint_preview() {
     let mut run = task_77_52_runner(ctx.clone());
     run(&mut app, vec![]);
     let session = SessionInfo {
-        session_id: "sid-new".into(),
+        session_id: "aaaaaaaa-0000-4000-8000-00000000000a".into(),
         directory: "/work/beta".into(),
         ..Default::default()
     };
@@ -13914,7 +13969,7 @@ fn test_task_77_82_session_dialog_button_hint_preview() {
     let t = texts(&out);
     for s in [
         "Continues this session in a new terminal.",
-        "hcom r sid-new",
+        "hcom r aaaaaaaa-0000-4000-8000-00000000000a",
         "Resume",
         "Cancel",
     ] {
@@ -13927,14 +13982,13 @@ fn test_task_77_82_session_dialog_button_hint_preview() {
     assert!(
         texts(&out)
             .iter()
-            .any(|x| x == "hcom r sid-new --hcom-prompt \"…\"")
+            .any(|x| x == "hcom r aaaaaaaa-0000-4000-8000-00000000000a --hcom-prompt \"…\"")
     );
     app.start_dir = "/elsewhere".into();
     let out = run(&mut app, vec![]);
     assert!(
-        texts(&out)
-            .iter()
-            .any(|x| x == "hcom r sid-new --dir /elsewhere --hcom-prompt \"…\"")
+        texts(&out).iter().any(|x| x
+            == "hcom r aaaaaaaa-0000-4000-8000-00000000000a --dir /elsewhere --hcom-prompt \"…\"")
     );
     // Tab order from the prompt: primary, then Cancel.
     let tab = || task_77_52_key(egui::Key::Tab, egui::Modifiers::NONE);
@@ -13965,7 +14019,7 @@ fn test_task_77_82_session_dialog_button_hint_preview() {
     let t = texts(&out);
     for s in [
         "Starts a new session from this one; the original stays.",
-        "hcom f sid-new",
+        "hcom f aaaaaaaa-0000-4000-8000-00000000000a",
         "Fork",
     ] {
         assert!(t.iter().any(|x| x == s), "{s} in {t:?}");
@@ -14018,8 +14072,8 @@ fn test_task_77_69_sessions_tab_resume_fork_transcript() {
         "cat_beta".into(),
         generation,
         Ok(vec![
-            session(now - 1200, "sid-new"),
-            session(now - 3 * 86400, "sid-old"),
+            session(now - 1200, "aaaaaaaa-0000-4000-8000-00000000000a"),
+            session(now - 3 * 86400, "bbbbbbbb-0000-4000-8000-00000000000b"),
         ]),
     ));
     app.set_message_window(Some(3600), None);
@@ -14039,8 +14093,8 @@ fn test_task_77_69_sessions_tab_resume_fork_transcript() {
             .any(|t| t == "1 of 2 sessions in the time window"),
         "{texts:?}"
     );
-    assert!(texts.iter().any(|t| t.contains("session sid-new")));
-    assert!(!texts.iter().any(|t| t.contains("session sid-old")));
+    assert!(texts.iter().any(|t| t.contains("session aaaaaaaa")));
+    assert!(!texts.iter().any(|t| t.contains("session bbbbbbbb")));
 
     let click = |app: &mut hcom_dashboard::app::HcomDashboardApp,
                  run: &mut dyn FnMut(
@@ -14069,11 +14123,20 @@ fn test_task_77_69_sessions_tab_resume_fork_transcript() {
 
     click(&mut app, &mut run, "Resume");
     assert!(app.show_start_dialog);
-    assert_eq!(app.start_command(), ["hcom", "r", "sid-new"]);
+    assert_eq!(
+        app.start_command(),
+        ["hcom", "r", "aaaaaaaa-0000-4000-8000-00000000000a"]
+    );
     app.start_prompt = "go on".into();
     assert_eq!(
         app.start_command(),
-        ["hcom", "r", "sid-new", "--hcom-prompt", "go on"]
+        [
+            "hcom",
+            "r",
+            "aaaaaaaa-0000-4000-8000-00000000000a",
+            "--hcom-prompt",
+            "go on"
+        ]
     );
     app.start_dir = "/elsewhere".into();
     assert_eq!(
@@ -14081,7 +14144,7 @@ fn test_task_77_69_sessions_tab_resume_fork_transcript() {
         [
             "hcom",
             "r",
-            "sid-new",
+            "aaaaaaaa-0000-4000-8000-00000000000a",
             "--dir",
             "/elsewhere",
             "--hcom-prompt",
@@ -14105,7 +14168,7 @@ fn test_task_77_69_sessions_tab_resume_fork_transcript() {
         [
             "hcom",
             "r",
-            "sid-new",
+            "aaaaaaaa-0000-4000-8000-00000000000a",
             "--dir",
             "/elsewhere",
             "--hcom-prompt",
@@ -14117,11 +14180,17 @@ fn test_task_77_69_sessions_tab_resume_fork_transcript() {
     app.sessions_content = Some((
         "cat_beta".into(),
         app.selection_generation,
-        Ok(vec![session(now - 1200, "sid-new")]),
+        Ok(vec![session(
+            now - 1200,
+            "aaaaaaaa-0000-4000-8000-00000000000a",
+        )]),
     ));
     click(&mut app, &mut run, "Fork");
     assert!(app.show_start_dialog);
-    assert_eq!(app.start_command(), ["hcom", "f", "sid-new"]);
+    assert_eq!(
+        app.start_command(),
+        ["hcom", "f", "aaaaaaaa-0000-4000-8000-00000000000a"]
+    );
     app.show_start_dialog = false;
     run(&mut app, vec![]);
 
@@ -14137,7 +14206,7 @@ fn test_task_77_69_sessions_tab_resume_fork_transcript() {
         recorded.lock().unwrap().iter().any(|r| matches!(
             r,
             ActionRequest::SessionTranscript { agent, path, .. }
-                if agent == "cat_beta" && path == "/t/sid-new.jsonl"
+                if agent == "cat_beta" && path == "/t/aaaaaaaa-0000-4000-8000-00000000000a.jsonl"
         )),
         "the session file is loaded for a stopped agent"
     );
@@ -14148,7 +14217,7 @@ fn test_task_77_69_sessions_tab_resume_fork_transcript() {
     // Header: start time and id (no title here), the path in a tooltip
     // (TASK-77.85).
     let header = format!(
-        "Session transcript: {} · sid-new",
+        "Session transcript: {} · aaaaaaaa",
         chrono::DateTime::from_timestamp(((now - 1200) / 60 * 60) as i64, 0)
             .unwrap()
             .with_timezone(&chrono::Local)
@@ -14168,7 +14237,7 @@ fn test_task_77_69_sessions_tab_resume_fork_transcript() {
         let out = run(&mut app, vec![]);
         tooltip |= out.shapes.iter().any(|c| {
             matches!(&c.shape,
-            egui::Shape::Text(t) if t.galley.text() == "/t/sid-new.jsonl")
+            egui::Shape::Text(t) if t.galley.text() == "/t/aaaaaaaa-0000-4000-8000-00000000000a.jsonl")
         });
     }
     assert!(tooltip, "path in the tooltip");

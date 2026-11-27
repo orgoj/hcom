@@ -56,9 +56,38 @@ pub struct LiveSession {
     pub launch_args: Vec<String>,
 }
 
-/// Tools `hcom r <session-id>` and `hcom f <session-id>` accept.
-const RESUME_TOOLS: &[&str] = &["claude", "codex", "gemini", "opencode", "kilo"];
-const FORK_TOOLS: &[&str] = &["claude", "codex", "opencode", "kilo"];
+/// Tools `hcom r <session-id>` and `hcom f <session-id>` accept: those whose
+/// `src/integration_spec.rs` entry has `resume` / `resume.fork` (a test keeps
+/// both lists equal to it).
+pub const RESUME_TOOLS: &[&str] = &[
+    "claude",
+    "gemini",
+    "codex",
+    "opencode",
+    "kilo",
+    "antigravity",
+    "cursor",
+    "kimi",
+    "pi",
+    "omp",
+    "hermes",
+    "copilot",
+    "qoder",
+    "grok",
+];
+pub const FORK_TOOLS: &[&str] = &[
+    "claude", "codex", "opencode", "kilo", "pi", "omp", "qoder", "grok",
+];
+
+/// A target `hcom r`/`hcom f` reads as a session id (`is_session_id` in
+/// `src/commands/resume.rs`): a UUID or an OpenCode-family `ses_<id>`;
+/// anything else it would take for an instance name.
+fn is_targetable_session_id(id: &str) -> bool {
+    let is_ses = id.len() >= 8
+        && id.starts_with("ses_")
+        && id[4..].chars().all(|c| c.is_ascii_alphanumeric());
+    uuid::Uuid::parse_str(id).is_ok() || is_ses
+}
 
 /// `1.2 MB`-style size.
 pub fn format_size(bytes: u64) -> String {
@@ -308,6 +337,12 @@ impl SessionInfo {
         }
         if !tools.contains(&self.tool.as_str()) {
             return Err(format!("{} sessions cannot be targeted by id", self.tool));
+        }
+        if !is_targetable_session_id(&self.session_id) {
+            return Err(format!(
+                "session id {} is not one hcom r/f can target",
+                self.session_id
+            ));
         }
         Ok(())
     }
