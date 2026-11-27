@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-11-27T18:10:00Z'
-updated_date: '2026-11-27T18:12:00Z'
+updated_date: '2026-11-27T18:58:00Z'
 labels: []
 dependencies: []
 type: feature
@@ -44,4 +44,6 @@ Uživatel chce všechny operace se session dělat z hcom-dashboardu přes dialog
 
 <!-- SECTION:NOTES:BEGIN -->
 Design review agent_architect (CHANGES REQUESTED) zapracováno do AC a plánu: pořadí resolve včetně živé session a OpenCode/Kilo DB cesty; explicitní parsování v hcom agent (forward by zahodil --last a zdvojil prompt); LAUNCH_VALUE_FLAGS a prompt před dry-run/--device; dashboard režim ContinueFrom, kontrola transcript_size u OpenCode/Kilo. Rozhodnuto: generické hcom <cli> + explicitní hcom agent; nová instance = nové jméno; resolve přes DB je OK, chyby uvádějí jen session id.
+
+Implementace čeká na výslovné schválení uživatele (odloženo 2026-11-27, větší změna).
 <!-- SECTION:NOTES:END -->
