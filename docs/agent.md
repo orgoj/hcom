@@ -707,6 +707,8 @@ For Herdr, `session` selects or creates the space (called a workspace by the CLI
 
 For Herdr-recognized tools, hcom identifies the outer PTY process to Herdr. Herdr screen manifests and native integrations manage working, idle, blocked state and session-resume metadata. The hcom `pane.report_agent` fallback is reserved for tools Herdr does not recognize.
 
+Known issue, Codex in Herdr (seen with Codex 0.172.0): at startup Codex sends a Kitty graphics query (`ESC _Gi=31,...`) and Herdr answers `ESC _Gi=31;OK ESC \`. Codex usually reads the answer itself. Rarely, timing goes wrong and the answer ends up in the Codex prompt as typed text `Gi=31;OK`. hcom then reports `launch_blocked` (`screen_settled_not_ready`), and messages stay queued because the prompt is not empty. Clear the prompt in the agent's pane and the queued messages are delivered. This is Codex/Herdr behavior; hcom does not filter it.
+
 For `terminal: orca`, hcom creates one unfocused tab in the local Orca runtime
 and selects the registered folder workspace matching the agent's canonical
 working directory. Orca is the terminal UI only: hcom still owns identity,
