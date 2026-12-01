@@ -101,6 +101,7 @@ pub fn capture_and_store_launch_context(db: &HcomDb, instance_name: &str) {
         "process_id",
         "terminal_preset_effective",
         "pid_identity",
+        "pid_ns",
         // Written by the launcher for the stop snapshot, handoff and resume.
         "agent_name",
         "dippy_policy_cwd",
@@ -1618,7 +1619,7 @@ mod tests {
                     "luna",
                     "claude",
                     1.0f64,
-                    r#"{"terminal_preset_effective":"herdr","pane_id":"p_7","process_id":"proc-1","pid_identity":"spawn-1","agent_name":"reviewer","dippy_policy_cwd":"/work","herdr_workspace":"ws","herdr_tab":"luna"}"#
+                    r#"{"terminal_preset_effective":"herdr","pane_id":"p_7","process_id":"proc-1","pid_identity":"spawn-1","pid_ns":"pid:[7]","agent_name":"reviewer","dippy_policy_cwd":"/work","herdr_workspace":"ws","herdr_tab":"luna"}"#
                 ],
             )
             .unwrap();
@@ -1645,6 +1646,7 @@ mod tests {
             ctx.get("pid_identity").and_then(|v| v.as_str()),
             Some("spawn-1")
         );
+        assert_eq!(ctx.get("pid_ns").and_then(|v| v.as_str()), Some("pid:[7]"));
         assert_eq!(
             ctx.get("agent_name").and_then(|v| v.as_str()),
             Some("reviewer")

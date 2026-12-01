@@ -13,6 +13,15 @@ pub fn identity(pid: u32) -> Option<String> {
     process_identity_platform(pid)
 }
 
+/// This process's PID namespace (e.g. `pid:[4026531836]`), where readable.
+/// A sandbox with its own PID namespace (Codex on Linux) sees none of the
+/// host's PIDs, so PIDs recorded in another namespace can't be judged here.
+pub fn pid_namespace() -> Option<String> {
+    std::fs::read_link("/proc/self/ns/pid")
+        .ok()
+        .map(|link| link.to_string_lossy().into_owned())
+}
+
 /// Whether this process runs inside an OS sandbox. Children inherit it for
 /// life, so long-lived daemons must not be started from one.
 ///

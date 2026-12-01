@@ -773,7 +773,8 @@ pub enum TrackedProcess {
     Reaped,
     /// It was gone but the row couldn't be stopped.
     ReapFailed(String),
-    /// Nothing to verify: remote, launching, or no stored identity.
+    /// Nothing to verify: remote, launching, no stored identity, or a PID
+    /// recorded in another PID namespace than the caller's.
     Unverifiable,
 }
 
@@ -787,6 +788,7 @@ pub fn reap_if_process_gone(db: &HcomDb, data: &InstanceRow) -> TrackedProcess {
     if data.status == ST_LAUNCHING
         || crate::instances::is_launching_placeholder(data)
         || data.origin_device_id.is_some()
+        || !data.pid_observable_here()
     {
         return TrackedProcess::Unverifiable;
     }
@@ -907,7 +909,10 @@ pub fn cleanup_stale_instances(
                 TrackedProcess::Alive | TrackedProcess::Unverifiable => {}
             }
 
-            if in_wake_grace {
+            // A caller in another PID namespace (a sandboxed agent's shell)
+            // can't tell a live PID from a dead one; leave the row to callers
+            // that can.
+            if in_wake_grace || !data.pid_observable_here() {
                 continue;
             }
 
@@ -1096,6 +1101,48 @@ mod tests {
 
         assert_eq!(deleted, 0, "a live process must never be unlinked");
         assert!(instance_exists(&db, "alive"));
+        cleanup(path);
+    }
+
+    /// A dead, stale row with a mismatching identity: both the identity reap
+    /// and the clock cleanup would retire it, unless its PID namespace is
+    /// foreign to the caller (a sandboxed shell sees no host PIDs).
+    fn insert_dead_row_in_namespace(db: &HcomDb, name: &str, pid_ns: &str) {
+        insert_stale_active(db, name, 3700, 2400, DEAD_PID);
+        db.conn()
+            .execute(
+                "UPDATE instances
+                 SET launch_context = json_object('pid_identity', 'gone-process', 'pid_ns', ?)
+                 WHERE name = ?",
+                rusqlite::params![pid_ns, name],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_cleanup_spares_rows_recorded_in_another_pid_namespace() {
+        let _guard = wake_test_guard();
+        let (db, path) = setup_test_db();
+        insert_dead_row_in_namespace(&db, "host_agent", "pid:[1]");
+
+        assert_eq!(
+            reap_if_process_gone(&db, &db.get_instance_full("host_agent").unwrap().unwrap()),
+            TrackedProcess::Unverifiable
+        );
+        assert_eq!(cleanup_stale_instances(&db, 3600, 3600), 0);
+        assert!(instance_exists(&db, "host_agent"));
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_cleanup_reaps_dead_rows_recorded_in_own_pid_namespace() {
+        let _guard = wake_test_guard();
+        let (db, path) = setup_test_db();
+        let own_ns = crate::sys::process::pid_namespace().expect("linux /proc");
+        insert_dead_row_in_namespace(&db, "dead_agent", &own_ns);
+
+        assert_eq!(cleanup_stale_instances(&db, 3600, 3600), 1);
+        assert!(!instance_exists(&db, "dead_agent"));
         cleanup(path);
     }
 

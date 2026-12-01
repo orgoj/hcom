@@ -151,6 +151,23 @@ impl InstanceRow {
         ctx.get("pid_identity")?.as_str().map(str::to_string)
     }
 
+    /// Whether this process can judge the liveness of the stored PID: it was
+    /// recorded in the caller's PID namespace. Rows recorded before namespaces
+    /// were stored can't tell and report `true`, as before.
+    pub fn pid_observable_here(&self) -> bool {
+        let recorded = self
+            .launch_context
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|ctx| ctx.get("pid_ns")?.as_str().map(str::to_string));
+        match recorded {
+            Some(recorded) => {
+                crate::sys::process::pid_namespace().as_deref() == Some(recorded.as_str())
+            }
+            None => true,
+        }
+    }
+
     /// Catalog agent this instance was launched from, if recorded. Differs
     /// from the instance name under `--as` and for roaming agents.
     pub fn catalog_agent_name(&self) -> Option<String> {
@@ -324,27 +341,31 @@ impl HcomDb {
         pid: u32,
         pid_identity: Option<&str>,
     ) -> Result<()> {
+        // The PID namespace it was observed from: only callers in the same
+        // namespace can judge it (see `InstanceRow::pid_observable_here`).
+        let pid_ns = crate::sys::process::pid_namespace();
         match pid_identity {
             Some(pid_identity) => self.conn.execute(
                 "UPDATE instances
                  SET pid = ?,
                      launch_context = json_set(
                          CASE WHEN json_valid(launch_context) THEN launch_context ELSE '{}' END,
-                         '$.pid_identity', ?
+                         '$.pid_identity', ?,
+                         '$.pid_ns', ?
                      )
                  WHERE name = ?",
-                params![pid as i64, pid_identity, name],
+                params![pid as i64, pid_identity, pid_ns, name],
             )?,
             None => self.conn.execute(
                 "UPDATE instances
                  SET pid = ?,
-                     launch_context = CASE
-                         WHEN json_valid(launch_context)
-                         THEN json_remove(launch_context, '$.pid_identity')
-                         ELSE launch_context
-                     END
+                     launch_context = json_set(
+                         CASE WHEN json_valid(launch_context)
+                              THEN json_remove(launch_context, '$.pid_identity') ELSE '{}' END,
+                         '$.pid_ns', ?
+                     )
                  WHERE name = ?",
-                params![pid as i64, name],
+                params![pid as i64, pid_ns, name],
             )?,
         };
         Ok(())
@@ -402,7 +423,7 @@ impl HcomDb {
              SET pid = NULL,
                  launch_context = CASE
                      WHEN json_valid(launch_context)
-                     THEN json_remove(launch_context, '$.pid_identity')
+                     THEN json_remove(launch_context, '$.pid_identity', '$.pid_ns')
                      ELSE launch_context
                  END
              WHERE name = ?",
@@ -1533,6 +1554,10 @@ mod tests {
         let launch_context: serde_json::Value = serde_json::from_str(&launch_context).unwrap();
         assert_eq!(launch_context["pane_id"], "42");
         assert_eq!(launch_context["pid_identity"], expected);
+        assert_eq!(
+            launch_context["pid_ns"],
+            crate::sys::process::pid_namespace().expect("linux /proc")
+        );
 
         db.clear_instance_pid("luna").unwrap();
         let (pid, launch_context): (Option<i64>, String) = db
@@ -1547,6 +1572,7 @@ mod tests {
         let launch_context: serde_json::Value = serde_json::from_str(&launch_context).unwrap();
         assert_eq!(launch_context["pane_id"], "42");
         assert!(launch_context.get("pid_identity").is_none());
+        assert!(launch_context.get("pid_ns").is_none());
 
         cleanup_test_db(db_path);
     }
