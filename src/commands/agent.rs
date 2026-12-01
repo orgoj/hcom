@@ -19,6 +19,9 @@ const PROJECT_DIR: &str = ".hcom";
 const PROJECT_FILE: &str = "agents.json";
 const EXTRA_CATALOGS_ENV: &str = "HCOM_AGENT_CATALOGS";
 pub(crate) const CATALOG_LAUNCH_ENV: &str = "HCOM_CATALOG_LAUNCH_ENV";
+/// PID of the `hcom agent` process that set CATALOG_LAUNCH_ENV: only its
+/// direct child applies that env, never a process that merely inherited it.
+pub(crate) const CATALOG_LAUNCH_PARENT_ENV: &str = "HCOM_CATALOG_LAUNCH_PARENT";
 const DEFAULT_CLI: &str = "claude";
 pub(crate) const DIPPY_POLICY_CWD: &str = "DIPPY_POLICY_CWD";
 /// Catalog name an agent was launched from; differs from HCOM_INSTANCE_NAME
@@ -3051,6 +3054,7 @@ fn run_hcom(
             CATALOG_LAUNCH_ENV,
             serde_json::to_string(&eff.env).expect("catalog env serialization cannot fail"),
         );
+        cmd.env(CATALOG_LAUNCH_PARENT_ENV, std::process::id().to_string());
     }
     if let Some(tc) = terminal_command {
         cmd.env("HCOM_TERMINAL", tc);

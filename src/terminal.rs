@@ -2521,6 +2521,18 @@ fn ensure_herdr_server_running() -> Result<()> {
 
     let mut cmd = std::process::Command::new("herdr");
     cmd.arg("server");
+    // Every pane inherits the server's env: a catalog launch that starts the
+    // server must not hand its own catalog env to all later agents.
+    if let Some(keys) = std::env::var(crate::commands::agent::CATALOG_LAUNCH_ENV)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
+    {
+        for key in keys.keys() {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env_remove(crate::commands::agent::CATALOG_LAUNCH_ENV);
+    cmd.env_remove(crate::commands::agent::CATALOG_LAUNCH_PARENT_ENV);
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());

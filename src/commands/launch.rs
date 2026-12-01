@@ -22,6 +22,12 @@ pub(crate) fn catalog_launch_env() -> Result<Option<HashMap<String, String>>> {
     let Some(raw) = std::env::var_os(super::agent::CATALOG_LAUNCH_ENV) else {
         return Ok(None);
     };
+    // Inherited from another launch (e.g. through a Herdr server's env):
+    // that env belongs to a different agent.
+    let parent = std::os::unix::process::parent_id().to_string();
+    if std::env::var(super::agent::CATALOG_LAUNCH_PARENT_ENV).ok() != Some(parent) {
+        return Ok(None);
+    }
     let raw = raw
         .into_string()
         .map_err(|_| anyhow::anyhow!("catalog launch environment is not valid UTF-8"))?;

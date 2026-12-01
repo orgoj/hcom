@@ -1987,6 +1987,7 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
         base_env.remove(crate::commands::agent::DIPPY_POLICY_CWD);
     }
     base_env.remove(crate::commands::agent::CATALOG_LAUNCH_ENV);
+    base_env.remove(crate::commands::agent::CATALOG_LAUNCH_PARENT_ENV);
     let bootstrap_exclude_value = base_env
         .get("HCOM_BOOTSTRAP_EXCLUDE")
         .cloned()

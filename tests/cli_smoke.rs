@@ -4755,6 +4755,84 @@ fn herdr_placement_belongs_to_one_launch_and_never_reaches_a_plain_child() {
 }
 
 #[test]
+fn catalog_launch_env_reaches_neither_an_autostarted_herdr_server_nor_a_later_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Hcom::new();
+    std::fs::write(
+        h.path().join("agents.json"),
+        r#"{"agents":{"coach":{"cli":"claude","env":{"SECRET_PATH":"/secret"}}}}"#,
+    )
+    .unwrap();
+    let bin = h.root_path().join("fake-herdr-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let started = h.root_path().join("herdr-started");
+    let server_env = h.root_path().join("herdr-server-env");
+    let herdr = bin.join("herdr");
+    std::fs::write(
+        &herdr,
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n\
+             \"status server\") [ -f '{started}' ] && echo '{{\"running\":true}}' || echo '{{\"running\":false}}' ;;\n\
+             \"server \") env > '{env}'; touch '{started}' ;;\n\
+             *) exit 1 ;;\nesac\n",
+            started = started.display(),
+            env = server_env.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = h.cmd();
+    let path = cmd
+        .get_envs()
+        .find(|(k, _)| *k == "PATH")
+        .and_then(|(_, v)| v)
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // The catalog launch autostarts Herdr; the pane launch itself fails on
+    // the fake, which is irrelevant here.
+    cmd.env("PATH", format!("{}:{path}", bin.display()))
+        .args(["agent", "coach", "--terminal", "herdr"])
+        .output()
+        .expect("run agent");
+    // Every pane inherits the server's environment.
+    let env = std::fs::read_to_string(&server_env).expect("herdr server was autostarted");
+    assert!(!env.contains("SECRET_PATH"), "env={env}");
+    assert!(!env.contains("HCOM_CATALOG_LAUNCH"), "env={env}");
+    assert!(!env.contains("HCOM_AGENT_NAME=coach"), "env={env}");
+
+    // A session that inherited another agent's catalog launch env (e.g. from
+    // an older server) must not apply it to a launch of its own.
+    let out = h
+        .cmd()
+        .env(
+            "HCOM_CATALOG_LAUNCH_ENV",
+            r#"{"FOREIGN_SECRET":"/foreign","HCOM_AGENT_NAME":"foreign_agent"}"#,
+        )
+        .env("HCOM_CATALOG_LAUNCH_PARENT", "1")
+        .args(["claude", "--terminal", "print", "--no-run-here"])
+        .output()
+        .expect("run plain launch");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = std::fs::read_to_string(h.path().join(".tmp/logs/hcom.log")).unwrap_or_default();
+    let scripts: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("native.script"))
+        .collect();
+    let plain = scripts.last().expect("plain launch logged its script");
+    assert!(!plain.contains("FOREIGN_SECRET"), "{plain}");
+    let launch_dir = h.path().join(".tmp/launch");
+    for entry in std::fs::read_dir(&launch_dir).unwrap() {
+        let script = std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default();
+        assert!(!script.contains("foreign_agent"), "script={script}");
+        assert!(!script.contains("/foreign"), "script={script}");
+    }
+}
+
+#[test]
 fn agent_agy_policy_cwd_survives_tracked_resume_and_cli_switch() {
     let h = Hcom::new();
     h.set_launch_env("DIPPY_POLICY_CWD", "/ambient-policy");
